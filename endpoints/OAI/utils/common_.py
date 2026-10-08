@@ -1,4 +1,6 @@
 import pathlib
+from time import monotonic
+
 from common import model
 from endpoints.OAI.types.common import (
     CompletionTokensDetails,
@@ -94,6 +96,106 @@ def get_timings(
     )
 
 
+def get_stream_timings(
+    generation: dict,
+    *,
+    single_generation: bool,
+    timings_per_token: bool,
+    suppress_finish: bool = False,
+) -> tuple[Timings | None, Timings | dict | None]:
+    """
+    Pick the timings for one stream chunk and for the final usage chunk.
+
+    llama-server reports full timings only on the last chunk. With
+    timings_per_token, earlier chunks carry a running llama.cpp-shaped dict
+    instead. include_usage moves the finish chunk's timings to the usage
+    chunk that follows it, so suppress_finish leaves that chunk without a
+    timings key but does not lose the final stats.
+    """
+    final = get_timings(generation) if single_generation else None
+    if suppress_finish and "finish_reason" in generation:
+        return final, None
+    if final is not None:
+        return final, final
+    live = generation.get("timings") if timings_per_token else None
+    return None, live
+
+
+class PerTokenTimings:
+    """
+    Running per-chunk timings for streamed generations with timings_per_token
+    enabled, matching llama.cpp's shape: the full slot-stats object on every
+    chunk (server_slot_stats::to_json), prompt-side numbers frozen since
+    prefill finished and predicted-side numbers measured from the first
+    streamed chunk.
+
+    The backend reports prompt-side figures on internal prefill stats events
+    (or public prefill-progress events when return_progress is on) and draft
+    stats only on the finish chunk, so prompt numbers start at the same zeros
+    get_timings reports for missing fields, and draft keys are never emitted
+    mid-stream (llama.cpp only sets them when draft tokens exist, and none are
+    reported per chunk here).
+    """
+
+    def __init__(self):
+        self._gen_start: float | None = None
+        self._baseline_n: int | None = None
+        self._cache_n = 0
+        self._prompt_n = 0
+        self._prompt_ms = 0.0
+
+    def observe_prefill(self, progress: dict) -> None:
+        """Absorb prefill stats (total/cache/processed/time_ms)."""
+        total = round(progress.get("total") or 0)
+        cache = round(progress.get("cache") or 0)
+        if total:
+            self._cache_n = cache
+            done = round(progress.get("processed") or 0) if "processed" in progress else total
+            self._prompt_n = max(done - cache, 0)
+        if progress.get("time_ms") is not None:
+            self._prompt_ms = float(progress["time_ms"])
+
+    def stamp(self, generation: dict) -> dict | None:
+        """Timings for one streamed generation, or None before rates exist.
+
+        The first token chunk establishes the time and token baselines and
+        returns None: a rate measured from the first token's own arrival
+        instant is garbage (sub-millisecond elapsed), so timings appear from
+        the next chunk on. Speculative chunks can carry several tokens, so
+        the baseline count is subtracted from later cumulative counts.
+        """
+        predicted_n = generation.get("generated_tokens")
+        if not predicted_n:
+            return None
+        now = monotonic()
+        if self._gen_start is None:
+            self._gen_start = now
+            self._baseline_n = predicted_n
+            return None
+        predicted_n -= self._baseline_n or 0
+        predicted_ms = (now - self._gen_start) * 1000
+
+        return {
+            "cache_n": self._cache_n,
+            "prompt_n": self._prompt_n,
+            "prompt_ms": self._prompt_ms,
+            "prompt_per_token_ms": (
+                self._prompt_ms / self._prompt_n if self._prompt_n > 0 else 0.0
+            ),
+            "prompt_per_second": (
+                1e3 / self._prompt_ms * self._prompt_n if self._prompt_ms > 0 else 0.0
+            ),
+            "predicted_n": predicted_n,
+            "predicted_ms": predicted_ms,
+            "predicted_per_token_ms": (
+                predicted_ms / predicted_n if predicted_ms > 0 else 0.0
+            ),
+            "predicted_per_second": (
+                1e3 / predicted_ms * predicted_n if predicted_ms > 0 else 0.0
+            ),
+        }
+
+
 def aggregate_usage_stats(
     usage_stats_list: list[UsageStats], prompt_groups: list[int] | None = None
 ) -> UsageStats:
@@ -101,7 +203,6 @@ def aggregate_usage_stats(
     Combine per generation usage. prompt_groups is parallel to usage_stats_list and
     names the prompt each entry belongs to, for requests that batch several prompts.
     """
-
     if len(usage_stats_list) == 1:
         return usage_stats_list[0]
 

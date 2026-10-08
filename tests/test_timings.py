@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ from endpoints.OAI.types.chat_completion import ChatCompletionRequest
 from endpoints.OAI.types.common import Timings
 from endpoints.OAI.types.completion import CompletionRequest
 from endpoints.OAI.utils import chat_completion, completion
+from endpoints.OAI.utils import completion as completion_utils
 from endpoints.OAI.utils.chat_completion import (
     _compose_response as compose_chat_response,
 )
@@ -18,7 +20,12 @@ from endpoints.OAI.utils.chat_completion import (
 from endpoints.OAI.utils.chat_completion import (
     _compose_serialize_stream_usage_chunk as compose_chat_usage_chunk,
 )
-from endpoints.OAI.utils.common_ import get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    PerTokenTimings,
+    get_stream_timings,
+    get_timings,
+    get_usage_stats,
+)
 from endpoints.OAI.utils.completion import (
     _compose_response as compose_text_response,
 )
@@ -312,6 +319,35 @@ class StreamAttachTests(unittest.TestCase):
 
         self.assertEqual(response.model, "my-model")
         self.assertEqual(response.id, "chatcmpl-abc")
+    def test_chat_chunk_carries_per_token_timings_dict(self):
+        # timings_per_token figures ride on chunks as plain dicts
+        chunk = {"index": 0, "delta_content": "Hel", "generated_tokens": 12}
+        timings = {
+            "predicted_n": 12,
+            "predicted_ms": 240.0,
+            "predicted_per_second": 50.0,
+        }
+        serialized, data, _, is_empty = compose_chat_chunk(
+            "id", chunk, "model", False, timings
+        )
+
+        self.assertEqual(data["timings"], timings)
+        self.assertIn("timings", serialized)
+        self.assertFalse(is_empty)
+
+    def test_chat_chunk_with_only_per_token_timings_is_not_empty(self):
+        # Tool-call text produces chunks with no visible delta but live timings
+        chunk = {"index": 0, "delta_content": ""}
+        timings = {"predicted_n": 3, "predicted_ms": 60.0, "predicted_per_second": 50.0}
+
+        _, _, _, is_empty = compose_chat_chunk("id", chunk, "model", False, timings)
+
+        self.assertFalse(is_empty)
+
+    def test_timings_per_token_defaults_false(self):
+        request = ChatCompletionRequest(model="m", messages=[])
+
+        self.assertFalse(request.timings_per_token)
 
     def test_stream_chunk_draft_keys_follow_the_timings_object(self):
         chunk = generation()
@@ -372,6 +408,264 @@ class StreamUsageFinishTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(choice["eos_reason"], "stop_token")
         self.assertEqual(choice["stop_str"], "<|im_end|>")
+class PerTokenTimingsTests(unittest.TestCase):
+    """Per-chunk timings stamps (timings_per_token), llama.cpp slot-stats shape."""
+
+    LLAMA_CPP_KEYS = (
+        "cache_n",
+        "prompt_n",
+        "prompt_ms",
+        "prompt_per_token_ms",
+        "prompt_per_second",
+        "predicted_n",
+        "predicted_ms",
+        "predicted_per_token_ms",
+        "predicted_per_second",
+    )
+
+    def test_nothing_stamped_before_the_first_token(self):
+        per_token = PerTokenTimings()
+
+        self.assertIsNone(per_token.stamp({"text": ""}))
+        self.assertIsNone(per_token.stamp({"generated_tokens": 0}))
+
+    def test_first_token_chunk_establishes_baseline_without_timings(self):
+        # A rate measured from the first token's own arrival instant is
+        # garbage (sub-millisecond elapsed), so the first stamped chunk
+        # carries no timings at all; rates start on the next chunk
+        per_token = PerTokenTimings()
+
+        self.assertIsNone(per_token.stamp({"generated_tokens": 3}))
+
+    def test_stamp_carries_the_full_llama_cpp_slot_stats_shape(self):
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 1})
+
+        stamped = per_token.stamp({"generated_tokens": 3})
+
+        for key in self.LLAMA_CPP_KEYS:
+            self.assertIn(key, stamped)
+        # Draft stats are only reported on the finish chunk, never per token
+        for key in ("draft_n", "draft_n_accepted"):
+            self.assertNotIn(key, stamped)
+
+    def test_predicted_side_counts_tokens_since_the_first_chunk(self):
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 2})
+
+        second = per_token.stamp({"generated_tokens": 5})
+        third = per_token.stamp({"generated_tokens": 9})
+
+        self.assertEqual(second["predicted_n"], 3)
+        self.assertEqual(third["predicted_n"], 7)
+        self.assertGreaterEqual(third["predicted_ms"], second["predicted_ms"])
+        self.assertGreater(second["predicted_per_second"], 0.0)
+
+    def test_live_rate_divides_tokens_since_baseline_by_elapsed_time(self):
+        # The first chunk can carry several speculative tokens; including them
+        # in later rates inflates live tok/s and disagrees with final timings
+        per_token = PerTokenTimings()
+        with patch("endpoints.OAI.utils.common_.monotonic", side_effect=[0.0, 1.0, 2.0]):
+            self.assertIsNone(per_token.stamp({"generated_tokens": 4}))
+            second = per_token.stamp({"generated_tokens": 10})
+            third = per_token.stamp({"generated_tokens": 12})
+
+        self.assertEqual(second["predicted_n"], 6)
+        self.assertEqual(second["predicted_ms"], 1000.0)
+        self.assertAlmostEqual(second["predicted_per_token_ms"], 1000 / 6)
+        self.assertEqual(second["predicted_per_second"], 6.0)
+
+        self.assertEqual(third["predicted_n"], 8)
+        self.assertEqual(third["predicted_ms"], 2000.0)
+        self.assertEqual(third["predicted_per_token_ms"], 250.0)
+        self.assertEqual(third["predicted_per_second"], 4.0)
+
+    def test_prompt_side_defaults_to_zeros_like_get_timings(self):
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 1})
+
+        stamped = per_token.stamp({"generated_tokens": 2})
+
+        self.assertEqual(stamped["cache_n"], 0)
+        self.assertEqual(stamped["prompt_n"], 0)
+        self.assertEqual(stamped["prompt_ms"], 0.0)
+        self.assertEqual(stamped["prompt_per_token_ms"], 0.0)
+        self.assertEqual(stamped["prompt_per_second"], 0.0)
+
+    def test_prefill_progress_fills_the_prompt_side(self):
+        per_token = PerTokenTimings()
+        per_token.observe_prefill({"total": 1000, "cache": 900, "time_ms": 60})
+        per_token.stamp({"generated_tokens": 1})
+
+        stamped = per_token.stamp({"generated_tokens": 2})
+
+        self.assertEqual(stamped["cache_n"], 900)
+        self.assertEqual(stamped["prompt_n"], 100)
+        self.assertEqual(stamped["prompt_ms"], 60.0)
+        self.assertEqual(stamped["prompt_per_token_ms"], 0.6)
+        self.assertAlmostEqual(stamped["prompt_per_second"], 1666.6666666666667)
+
+    def test_prefill_rate_tracks_processed_tokens_not_total(self):
+        per_token = PerTokenTimings()
+        per_token.observe_prefill(
+            {"total": 1000, "cache": 600, "processed": 700, "time_ms": 50}
+        )
+        per_token.stamp({"generated_tokens": 1})
+
+        mid = per_token.stamp({"generated_tokens": 2})
+
+        self.assertEqual(mid["cache_n"], 600)
+        self.assertEqual(mid["prompt_n"], 100)
+        self.assertEqual(mid["prompt_ms"], 50.0)
+        self.assertAlmostEqual(mid["prompt_per_second"], 2000.0)
+
+        per_token.observe_prefill(
+            {"total": 1000, "cache": 600, "processed": 1000, "time_ms": 200}
+        )
+        final = per_token.stamp({"generated_tokens": 3})
+
+        self.assertEqual(final["prompt_n"], 400)
+        self.assertEqual(final["prompt_per_second"], 2000.0)
+
+    def test_prefill_progress_without_time_keeps_zero_rates(self):
+        per_token = PerTokenTimings()
+        per_token.observe_prefill({"total": 1000, "cache": 900})
+        per_token.stamp({"generated_tokens": 1})
+
+        stamped = per_token.stamp({"generated_tokens": 2})
+
+        self.assertEqual(stamped["prompt_n"], 100)
+        self.assertEqual(stamped["prompt_ms"], 0.0)
+        self.assertEqual(stamped["prompt_per_second"], 0.0)
+
+
+class PerTokenCollectorTests(unittest.TestCase):
+    def test_internal_prefill_stats_feed_timings_without_sse_progress(self):
+        async def fake_stream(*args, **kwargs):
+            yield {
+                "_prefill_timings": {
+                    "total": 1000,
+                    "cache": 900,
+                    "time_ms": 60,
+                }
+            }
+            yield {"text": "a", "generated_tokens": 1}
+            yield {"text": "b", "generated_tokens": 2}
+
+        params = CompletionRequest(model="m", prompt="hi", timings_per_token=True)
+        queue = asyncio.Queue()
+        container = SimpleNamespace(stream_generate=fake_stream)
+
+        with patch.object(completion_utils.model, "container", container):
+            asyncio.run(
+                completion_utils._stream_collector(
+                    0, queue, "id", "hi", params, disconnect_handler=None
+                )
+            )
+
+        chunks = []
+        while not queue.empty():
+            chunks.append(queue.get_nowait())
+
+        self.assertEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertNotIn("prompt_progress", chunk)
+            self.assertNotIn("_prefill_timings", chunk)
+        self.assertNotIn("timings", chunks[0])
+        self.assertEqual(chunks[1]["timings"]["prompt_n"], 100)
+        self.assertEqual(chunks[1]["timings"]["predicted_n"], 1)
+
+
+class StreamTimingSelectionTests(unittest.TestCase):
+    """Which timings go on the chunk vs. the trailing usage chunk."""
+
+    def test_live_timings_survive_include_usage_on_midstream_chunks(self):
+        # suppress_finish is true for every chunk of an n=1 request with
+        # include_usage; it must only blank the finish chunk, not the stream
+        live = {"predicted_n": 5, "predicted_per_second": 42.0}
+        chunk = {"index": 0, "delta_content": "hi", "timings": live}
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=True,
+            timings_per_token=True,
+            suppress_finish=True,
+        )
+
+        self.assertIsNone(final)
+        self.assertIs(on_chunk, live)
+
+    def test_finish_chunk_hands_final_timings_to_usage_chunk(self):
+        chunk = generation()
+        chunk["timings"] = {"predicted_n": 1, "predicted_per_second": 99.0}
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=True,
+            timings_per_token=True,
+            suppress_finish=True,
+        )
+
+        self.assertIsInstance(final, Timings)
+        self.assertEqual(final.predicted_n, 50)
+        self.assertIsNone(on_chunk)
+
+    def test_finish_chunk_carries_final_timings_without_usage(self):
+        final, on_chunk = get_stream_timings(
+            generation(),
+            single_generation=True,
+            timings_per_token=False,
+            suppress_finish=False,
+        )
+
+        self.assertIs(on_chunk, final)
+
+    def test_n_greater_than_one_keeps_live_per_choice_stats(self):
+        # Full timings stay off for n>1 (one object cannot describe several
+        # choices), but each choice has its own live stamp while streaming
+        live = {"predicted_per_second": 42.0}
+        chunk = generation(timings=live)
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=False,
+            timings_per_token=True,
+            suppress_finish=False,
+        )
+
+        self.assertIsNone(final)
+        self.assertIs(on_chunk, live)
+
+
+class CompletionsPerTokenChunkTests(unittest.TestCase):
+    def test_text_chunk_carries_per_token_timings_dict(self):
+        # timings_per_token figures ride on chunks as plain dicts, same as chat
+        chunk = {"index": 0, "delta_content": "Hel", "generated_tokens": 12}
+        timings = {
+            "predicted_n": 12,
+            "predicted_ms": 240.0,
+            "predicted_per_second": 50.0,
+        }
+        serialized, data, _, is_empty = compose_text_chunk(
+            "id", chunk, "model", False, timings
+        )
+
+        self.assertEqual(data["timings"], timings)
+        self.assertIn("timings", serialized)
+        self.assertFalse(is_empty)
+
+    def test_text_chunk_with_only_per_token_timings_is_not_empty(self):
+        chunk = {"index": 0, "delta_content": ""}
+        timings = {"predicted_n": 3, "predicted_ms": 60.0, "predicted_per_second": 50.0}
+
+        _, _, _, is_empty = compose_text_chunk("id", chunk, "model", False, timings)
+
+        self.assertFalse(is_empty)
+
+    def test_timings_per_token_defaults_false_on_completions(self):
+        request = CompletionRequest(model="m", prompt="hi")
+
+        self.assertFalse(request.timings_per_token)
 
 
 if __name__ == "__main__":

@@ -55,7 +55,13 @@ from endpoints.OAI.utils.tools import (
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.toolcall_stream import make_delta_streamer
-from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    PerTokenTimings,
+    aggregate_usage_stats,
+    get_stream_timings,
+    get_timings,
+    get_usage_stats,
+)
 
 
 def _start_in_reasoning_mode(prompt: str, user_suffix_len: int = 0) -> bool:
@@ -214,7 +220,7 @@ def _compose_serialize_stream_chunk(
     generation: Optional[dict] = None,
     model_name: Optional[str] = None,
     suppress_finish: bool = False,
-    timings: Optional[Timings] = None,
+    timings: Timings | dict | None = None,
     include_role: bool = False,
 ) -> tuple[str, dict, Optional[str], bool]:
     """
@@ -274,13 +280,20 @@ def _compose_serialize_stream_chunk(
         data["prompt_progress"] = progress
 
     if timings is not None:
-        data["timings"] = timings.model_dump(mode="json")
+        data["timings"] = (
+            timings.model_dump(mode="json") if isinstance(timings, Timings) else timings
+        )
 
     # Serialize
     s = json.dumps(data, ensure_ascii=False)  # TODO: Investigate ensure_ascii
 
     # Check if no data
-    is_empty = not delta and not progress and not (finish_reason and not suppress_finish)
+    is_empty = (
+        not delta
+        and not progress
+        and timings is None
+        and not (finish_reason and not suppress_finish)
+    )
     return s, data, finish_reason, is_empty
 
 
@@ -960,6 +973,10 @@ async def _chat_stream_collector(
     # Collect logprobs
     collected_logprobs = []
 
+    # Live per-chunk timings (llama.cpp's timings_per_token), full slot-stats
+    # shape on every chunk; the last chunk carries get_timings instead
+    per_token_timings = PerTokenTimings() if params.timings_per_token else None
+
     try:
         new_generation = mc.stream_generate(
             request_id,
@@ -975,9 +992,18 @@ async def _chat_stream_collector(
         async for generation in new_generation:
             generation["index"] = task_idx
 
-            # Forward prefill progress events directly to the stream
-            if "_prefill_progress" in generation:
-                if streaming_mode and gen_queue is not None:
+            # Public progress goes to the stream; internal stats only feed
+            # timings_per_token, so return_progress=false emits no SSE chunk
+            progress = generation.get("_prefill_progress")
+            internal_stats = (
+                generation.get("_prefill_timings") if per_token_timings else None
+            )
+            if progress is not None or internal_stats is not None:
+                if per_token_timings:
+                    per_token_timings.observe_prefill(
+                        progress if progress is not None else internal_stats
+                    )
+                if progress is not None and streaming_mode and gen_queue is not None:
                     await gen_queue.put(generation)
                 continue
 
@@ -1075,6 +1101,13 @@ async def _chat_stream_collector(
                         generation["delta_tool_calls"] = _parse_tool_calls(
                             full_tool, tool_format, label, param_types
                         )
+                # Live generation TPS (llama.cpp's timings_per_token), cumulative
+                # since the first token; the last chunk carries get_timings instead
+                if per_token_timings:
+                    stamped = per_token_timings.stamp(generation)
+                    if stamped is not None:
+                        generation["timings"] = stamped
+
                 await gen_queue.put(generation)
 
             # End
@@ -1158,11 +1191,16 @@ async def stream_generate_chat_completion(
             if isinstance(generation, Exception):
                 raise generation
 
-            # llama-server attaches timings to the stream's last chunk: the usage
-            # chunk when include_usage is set, otherwise the chunk carrying
-            # finish_reason. Timings describe one generation, so n>1 reports none.
-            timings = get_timings(generation) if data.n == 1 else None
+            # llama-server attaches full timings to the last chunk; timings_per_token
+            # adds a running figure to earlier ones. With include_usage, the finish
+            # chunk hands its timings to the usage chunk that follows it.
             suppress_finish = return_usage and remaining_n == 1
+            final_timings, chunk_timings = get_stream_timings(
+                generation,
+                single_generation=data.n == 1,
+                timings_per_token=data.timings_per_token,
+                suppress_finish=suppress_finish,
+            )
 
             # Create and serialize chunk
             chunk, chunk_dict, finish_reason, is_empty = _compose_serialize_stream_chunk(
@@ -1170,7 +1208,7 @@ async def stream_generate_chat_completion(
                 generation,
                 model_name,
                 suppress_finish,
-                None if suppress_finish else timings,
+                chunk_timings,
                 include_role=generation.get("index") not in role_sent,
             )
             if not is_empty:
@@ -1190,7 +1228,7 @@ async def stream_generate_chat_completion(
                             generation["index"],
                             finish_reason,
                             model_name,
-                            timings,
+                            final_timings,
                             eos_reason=generation.get("eos_reason"),
                         )
                         yield usage_chunk

@@ -124,6 +124,16 @@ class CommonCompletionRequest(BaseSamplerRequest):
         ),
     )
 
+    timings_per_token: Optional[bool] = Field(
+        default=False,
+        description=(
+            "Stream generation speed with each chunk (default: False). In stream "
+            "mode, emits a top-level timings object with predicted_n, "
+            "predicted_ms and predicted_per_second from the second token on, "
+            "in llama.cpp's format."
+        ),
+    )
+
     # Extra OAI request stuff
     best_of: Optional[int] = Field(
         description="Not parsed. Only used for OAI compliance.", default=None
