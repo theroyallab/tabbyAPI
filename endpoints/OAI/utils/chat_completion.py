@@ -46,6 +46,7 @@ from endpoints.OAI.utils.stream_parser import (
     ChannelStreamParser,
     GlimmerStreamParser,
     HarmonyStreamParser,
+    InklingStreamParser,
     TagStreamParser,
 )
 from endpoints.OAI.utils.tools import (
@@ -141,8 +142,8 @@ def _resolve_start_in_reasoning(prompt: str, data: ChatCompletionRequest) -> boo
     """Determine whether generation starts inside a reasoning block."""
 
     mc = model.container
-    if mc.harmony or mc.muse_glimmer:
-        # Harmony and Glimmer message headers determine the channel; there
+    if mc.harmony or mc.muse_glimmer or mc.inkling:
+        # Harmony, Glimmer and Inkling message headers determine the channel; there
         # is no ambiguity for the parser to resolve, except for a continued
         # message, whose header is in the prompt
         return _continued_field(data) == "reasoning_content"
@@ -377,9 +378,29 @@ async def format_messages_with_template(
     template_vars = unwrap(existing_template_vars, {})
     mm_embeddings = MultimodalEmbeddingWrapper() if model.container.use_vision else None
 
+    # Inkling's template renders every content part as a message of its own,
+    # so the parts are kept; an image renders as a fixed placeholder, which
+    # the image's embedding replaces after rendering
+    keep_parts = model.container.inkling
+
     # Convert all messages to a dictionary representation
     message_dicts: List[dict] = []
     for message in messages:
+        if keep_parts and isinstance(message.content, list):
+            parts = []
+            for content in message.content:
+                if content.type == "text":
+                    parts.append({"type": "text", "text": content.text or ""})
+                elif content.type == "image_url" and mm_embeddings:
+                    await mm_embeddings.add(model.container, content.image_url.url)
+                    parts.append({"type": "image_url"})
+
+            message_dict = message.model_dump(exclude_none=True)
+            message_dict["content"] = parts
+            _expose_reasoning(message_dict)
+            message_dicts.append(message_dict)
+            continue
+
         if isinstance(message.content, list):
             concatenated_content = ""
             for content in message.content:
@@ -426,7 +447,31 @@ async def format_messages_with_template(
     template_vars.update({"messages": message_dicts, **special_tokens_dict})
 
     prompt = await model.container.prompt_template.render(template_vars)
+    if keep_parts and mm_embeddings and mm_embeddings.text_alias:
+        prompt = _place_images(prompt, mm_embeddings.text_alias)
     return prompt, mm_embeddings, template_vars
+
+
+# Where Inkling's template puts an image: the image marker and a placeholder
+# token, both of which the embedding's own tokens stand in for
+INKLING_IMAGE_PLACEHOLDER = re.compile(r"<\|content_image\|>(?:<\|unused_\d+\|>)?")
+
+
+def _place_images(prompt: str, aliases: List[str]) -> str:
+    """Replace the template's image placeholders with the images' aliases, in order."""
+
+    pieces = INKLING_IMAGE_PLACEHOLDER.split(prompt)
+    if len(pieces) - 1 != len(aliases):
+        raise HTTPException(
+            400,
+            f"The chat template placed {len(pieces) - 1} images, but the request has "
+            f"{len(aliases)}. Images are accepted in user and tool messages only.",
+        )
+
+    placed = [pieces[0]]
+    for alias, piece in zip(aliases, pieces[1:], strict=True):
+        placed += [alias, piece]
+    return "".join(placed)
 
 
 # The tag mechanism and cut logic are ported from render_jinja_template in
@@ -757,6 +802,8 @@ def _reasoning_budget_injection(mc, message: str) -> Optional[str]:
         suffix = "<|end|><|start|>assistant<|channel|>final<|message|>"
     elif mc.muse_glimmer:
         suffix = "<|eom|><|start|>assistant to=user<|message|>"
+    elif mc.inkling:
+        suffix = "<|end_message|><|message_model|><|content_text|>"
     elif mc.reasoning and mc.reasoning_start_token and mc.reasoning_end_token:
         suffix = mc.reasoning_end_token
     else:
@@ -814,6 +861,12 @@ async def _chat_stream_collector(
         use_think = False
         use_tool = False
         parser = GlimmerStreamParser(initial_channel)
+    elif mc.inkling:
+        # And for Inkling, whose messages are typed by their opening token
+        tool_format = "inkling"
+        use_think = False
+        use_tool = False
+        parser = InklingStreamParser(initial_channel)
     else:
         tool_format = mc.tool_format
         t_tool_start, t_tool_end = get_toolcall_tags(tool_format)

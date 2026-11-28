@@ -243,6 +243,7 @@ class ExllamaV3Container:
     tool_format: Optional[str] = None
     harmony: bool = False
     muse_glimmer: bool = False
+    inkling: bool = False
     reasoning_budget_tokens: Optional[int] = None
     reasoning_budget_message: Optional[str] = None
 
@@ -860,10 +861,50 @@ class ExllamaV3Container:
                     "settings in the model config; they will be ignored."
                 )
 
-        # Resolve "auto" reasoning tokens. Harmony and Glimmer carry reasoning
-        # in their message structure, so tags don't apply there
+        # Inkling 2 message format: likewise baked into the special tokens,
+        # none of which the other two formats share
+        inkling = kwargs.get("inkling")
+        if self.tool_format in ("inkling", "inkling2"):
+            # Inkling isn't a tag-based tool format; selecting it as one
+            # enables full Inkling parsing
+            if inkling is False:
+                xlogger.warning(
+                    f"tool_format: {self.tool_format} has no effect when "
+                    "inkling is set to false; tool calls will not be parsed."
+                )
+            else:
+                inkling = True
+        if inkling is None:
+            inkling = all(
+                self.tokenizer.single_id(token) is not None
+                for token in (
+                    "<|message_model|>",
+                    "<|content_text|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
+                )
+            )
+        if inkling and (self.harmony or self.muse_glimmer):
+            xlogger.warning(
+                "inkling is enabled along with another message format; using "
+                f"{'Harmony' if self.harmony else 'Muse Glimmer'} and ignoring inkling."
+            )
+            inkling = False
+        self.inkling = bool(inkling)
+        if self.inkling:
+            xlogger.info("Using the Inkling 2 format for reasoning and tool call parsing.")
+            if self.reasoning_explicit or (
+                self.tool_format and self.tool_format not in ("inkling", "inkling2")
+            ):
+                xlogger.warning(
+                    "Inkling supersedes the reasoning and tool format settings "
+                    "in the model config; they will be ignored."
+                )
+
+        # Resolve "auto" reasoning tokens. Harmony, Glimmer and Inkling carry
+        # reasoning in their message structure, so tags don't apply there
         reasoning_evidence = "config"
-        if self.harmony or self.muse_glimmer:
+        if self.harmony or self.muse_glimmer or self.inkling:
             self.reasoning_start_token = None
             self.reasoning_end_token = None
         elif self.reasoning and not self.reasoning_explicit:
@@ -885,6 +926,8 @@ class ExllamaV3Container:
             summary = "Harmony message format"
         elif self.muse_glimmer:
             summary = "Muse Glimmer message format"
+        elif self.inkling:
+            summary = "Inkling 2 message format"
         else:
             parts = []
             if self.tool_format:
@@ -2451,7 +2494,7 @@ class ExllamaV3Container:
         constrained = params.json_schema or params.regex_pattern or params.grammar_string
         if constrained and channel_parser:
             grammar_handler.gate = MessageGate(
-                message_token=self.tokenizer.single_id("<|message|>"),
+                message_token=self.tokenizer.single_id(channel_parser.CONTENT_OPENER),
                 boundary_tokens=frozenset(
                     self.tokenizer.single_id(token) for token in channel_parser.structural_tokens
                 ),

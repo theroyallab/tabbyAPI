@@ -75,6 +75,7 @@ class ExposingReasoningTests(unittest.IsolatedAsyncioTestCase):
             prompt_template=PromptTemplate("test", template),
             use_vision=False,
             harmony=harmony,
+            inkling=False,
             get_special_tokens=lambda: {},
         )
         with patch.object(chat_completion.model, "container", container):

@@ -50,6 +50,7 @@ def make_mc(chunks, **overrides):
     mc = SimpleNamespace(
         harmony=False,
         muse_glimmer=False,
+        inkling=False,
         tool_format="qwen3_coder",
         reasoning=True,
         reasoning_start_token=RS,

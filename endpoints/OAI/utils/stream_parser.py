@@ -180,22 +180,25 @@ class TagStreamParser:
 class ChannelStreamParser:
     """
     Base for formats that structure the whole response — reasoning, content
-    and tool calls — as a sequence of messages `{header}<|message|>{body}`,
-    where the header determines the channel and any other structural token
-    ends the body and opens the next header. Generation begins after the
-    prompt's `<|start|>assistant`, so parsing starts inside a message header,
-    unless initial_channel gives the channel of a message the prompt leaves
-    open, as when continuing one.
+    and tool calls — as a sequence of messages `{header}{opener}{body}`, where
+    an opener token ends the header, the header and opener together determine
+    the channel, and any other structural token ends the body and opens the
+    next header. Harmony and Glimmer have one opener, `<|message|>`; Inkling
+    opens each message with a token naming its type. Generation begins inside
+    a message header (after the prompt's `<|start|>assistant`, or at the
+    model's own first header), unless initial_channel gives the channel of a
+    message the prompt leaves open, as when continuing one.
 
-    Subclasses define the structural tokens (_TOKENS, which must include
-    `<|message|>`), the terminator appended to emitted tool messages
-    (_TOOL_END) and the header-to-channel mapping (_resolve_channel).
+    Subclasses define the structural tokens (_TOKENS, which include the
+    openers), the openers (_OPENERS), the opener of the content message
+    (CONTENT_OPENER, on which a grammar comes into force), the terminator
+    appended to emitted tool messages (_TOOL_END) and the mapping from header
+    and opener to channel (_resolve_channel).
 
     Tool messages are emitted on the tool channel as
-    `{header}<|message|>{body}{_TOOL_END}`, to be parsed with the matching
-    tool call format. The token that ends the last message is usually a stop
-    token and never arrives in the text; finish() closes an open tool
-    message.
+    `{header}{opener}{body}{_TOOL_END}`, to be parsed with the matching tool
+    call format. The token that ends the last message is usually a stop token
+    and never arrives in the text; finish() closes an open tool message.
     """
 
     _HEADER = "header"
@@ -203,10 +206,12 @@ class ChannelStreamParser:
 
     # Subclass interface
     _TOKENS: List[str]
+    _OPENERS: Tuple[str, ...] = ("<|message|>",)
+    CONTENT_OPENER = "<|message|>"
     _TOOL_END: str
 
-    def _resolve_channel(self, header: str) -> str:
-        """Map a message header to a channel."""
+    def _resolve_channel(self, header: str, opener: str) -> str:
+        """Map a message header and the token that ended it to a channel."""
         raise NotImplementedError
 
     @property
@@ -214,8 +219,11 @@ class ChannelStreamParser:
         return self._TOKENS
 
     def opens_content(self, header: str) -> bool:
-        """Whether a message with this header is routed to the content channel."""
-        return self._resolve_channel(header) == CONTENT
+        """
+        Whether a message with this header, opened by CONTENT_OPENER, is
+        routed to the content channel.
+        """
+        return self._resolve_channel(header, self.CONTENT_OPENER) == CONTENT
 
     def __init__(self, initial_channel: Optional[str] = None):
         self._state = self._HEADER if initial_channel is None else self._BODY
@@ -301,11 +309,11 @@ class ChannelStreamParser:
             events.append((self._channel, text))
 
     def _handle_token(self, token: str, events: list):
-        if token == "<|message|>":
+        if token in self._OPENERS:
             if self._state == self._HEADER:
-                self._channel = self._resolve_channel(self._header)
+                self._channel = self._resolve_channel(self._header, token)
                 if self._channel == TOOL:
-                    events.append((TOOL, self._header + "<|message|>"))
+                    events.append((TOOL, self._header + token))
                 self._state = self._BODY
             return
 
@@ -338,7 +346,7 @@ class HarmonyStreamParser(ChannelStreamParser):
     _TOKENS = ["<|start|>", "<|message|>", "<|end|>", "<|return|>", "<|call|>"]
     _TOOL_END = "<|call|>"
 
-    def _resolve_channel(self, header: str) -> str:
+    def _resolve_channel(self, header: str, opener: str) -> str:
         channel = re.search(r"<\|channel\|>\s*(\w+)", header)
         channel = channel.group(1) if channel else None
         recipient = re.search(r"\bto=\S+", header)
@@ -375,7 +383,7 @@ class GlimmerStreamParser(ChannelStreamParser):
     _TOKENS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
     _TOOL_END = "<|eom|>"
 
-    def _resolve_channel(self, header: str) -> str:
+    def _resolve_channel(self, header: str, opener: str) -> str:
         recipient = re.search(r"\bto=([^\s<]+)", header)
         recipient = recipient.group(1) if recipient else None
 
@@ -384,6 +392,53 @@ class GlimmerStreamParser(ChannelStreamParser):
         if recipient and recipient != "user":
             return TOOL
         # to=user and messages without a recipient
+        return CONTENT
+
+
+class InklingStreamParser(ChannelStreamParser):
+    """
+    Splits generated text in the Inkling 2 format into
+    reasoning/content/tool channels.
+
+    A turn is a chain of messages, each opened by `<|message_model|>` and a
+    token naming its type, and closed by `<|end_message|>`; the turn ends with
+    `<|content_model_end_sampling|>`, the stop token. There is no generation
+    prompt, so the model writes its own first header. A tool call's header is
+    the tool's name:
+
+        <|message_model|><|content_thinking|>...reasoning...<|end_message|>
+        <|message_model|><|content_text|>...content...<|end_message|>
+        <|message_model|>get_weather<|content_invoke_tool_json|>{...}<|end_message|>
+
+    Routing, as the model's own response_template does it: thinking ->
+    reasoning, invoke_tool_json -> tool, text, invoke_tool_text and tool_error
+    -> content. Tool messages are parsed with the "inkling" tool format.
+    """
+
+    _OPENERS = (
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_invoke_tool_text|>",
+        "<|content_tool_error|>",
+    )
+    CONTENT_OPENER = "<|content_text|>"
+    _TOKENS = [
+        *_OPENERS,
+        "<|message_model|>",
+        "<|message_user|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ]
+    _TOOL_END = "<|end_message|>"
+
+    def _resolve_channel(self, header: str, opener: str) -> str:
+        if opener == "<|content_thinking|>":
+            return REASONING
+        if opener == "<|content_invoke_tool_json|>":
+            return TOOL
         return CONTENT
 
 

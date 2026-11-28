@@ -229,6 +229,7 @@ def container(**kwargs):
     defaults = dict(
         harmony=False,
         muse_glimmer=False,
+        inkling=False,
         reasoning=True,
         reasoning_start_token="<think>",
         reasoning_end_token="</think>",

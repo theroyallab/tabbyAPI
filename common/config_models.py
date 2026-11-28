@@ -641,6 +641,16 @@ class ModelConfig(BaseConfigModel):
             "reasoning and tool format settings."
         ),
     )
+    inkling: Optional[bool] = Field(
+        None,
+        description=(
+            "Parse responses in the Inkling 2 message format.\n"
+            "Auto-detected from the model's special tokens by default; set to\n"
+            "true or false to override. Setting 'tool_format: inkling' is\n"
+            "equivalent to setting this to true. When active, supersedes the\n"
+            "reasoning and tool format settings."
+        ),
+    )
 
     _metadata: Metadata = PrivateAttr(Metadata())
     model_config = ConfigDict(protected_namespaces=())

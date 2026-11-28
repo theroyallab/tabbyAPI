@@ -383,6 +383,12 @@ model:
   # When active, supersedes the reasoning and tool format settings.
   muse_glimmer:
 
+  # Parse responses in the Inkling 2 message format.
+  # Auto-detected from the model's special tokens by default; set to true or false
+  # to override. Setting 'tool_format: inkling' is equivalent to setting this to true.
+  # When active, supersedes the reasoning and tool format settings.
+  inkling:
+
 # Options for draft models (speculative decoding)
 # This will use more VRAM!
 draft_model:
