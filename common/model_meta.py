@@ -83,7 +83,9 @@ def _read_config_meta(config_path: pathlib.Path, mtime: int) -> Optional[ModelCa
     merged = {**cfg, **text_cfg}
 
     return ModelCardMeta(
-        n_ctx_train=int(merged.get("max_position_embeddings") or 0),
+        n_ctx_train=int(
+            merged.get("max_position_embeddings") or merged.get("model_max_length") or 0
+        ),
         n_vocab=int(merged.get("vocab_size") or 0),
         n_embd=int(merged.get("hidden_size") or 0),
     )

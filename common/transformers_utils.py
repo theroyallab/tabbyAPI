@@ -75,6 +75,7 @@ class GenerationConfig(BaseModel):
 
 class TextConfig(BaseModel):
     max_position_embeddings: int = None
+    model_max_length: Optional[int] = None
     bos_token_id: Optional[Union[int, List[int]]] = None
 
 
@@ -85,6 +86,7 @@ class HuggingFaceConfig(BaseModel):
     """
 
     max_position_embeddings: int = None
+    model_max_length: Optional[int] = None
     architectures: Optional[List[str]] = None
     text_config: Optional[TextConfig] = None
     bos_token_id: Optional[Union[int, List[int]]] = None
@@ -140,12 +142,22 @@ class HuggingFaceConfig(BaseModel):
             return []
 
     def get_max_position_embeddings(self, default: int | None = 4096) -> int:
-        if self.text_config is not None and self.text_config.max_position_embeddings is not None:
-            return self.text_config.max_position_embeddings
-        elif self.max_position_embeddings is not None:
-            return self.max_position_embeddings
-        else:
-            return default
+        """
+        The model's context length: max_position_embeddings, or failing that
+        model_max_length (Inkling 2 names it so), the text model's own in a
+        multimodal config before the top level's.
+        """
+
+        text_config = self.text_config
+        for value in (
+            text_config.max_position_embeddings if text_config else None,
+            self.max_position_embeddings,
+            text_config.model_max_length if text_config else None,
+            self.model_max_length,
+        ):
+            if value is not None:
+                return value
+        return default
 
 
 class TokenizerConfig(BaseModel):
