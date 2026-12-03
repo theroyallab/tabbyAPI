@@ -711,10 +711,43 @@ class DraftModelConfig(BaseConfigModel):
         default_factory=list,
         description=(
             "Array of VRAM sizes to split between GPUs, in GB (default: []).\n"
-            "If this isn't filled in, the draft model is autosplit.\n"
-            "Ignored for draft models that load alongside their target model\n"
-            "(e.g. Gemma4 assistant drafters), which follow the target's split."
+            "If this isn't filled in, the draft model is autosplit. A 0 leaves that\n"
+            "GPU out, so e.g. [0, 0, 8] puts the drafter on the third GPU alone.\n"
+            "Applies to draft models and MTP heads alike. Ignored for drafters that\n"
+            "load alongside their target model (e.g. Gemma4 assistant drafters,\n"
+            "Hy4-Flash's MTP head), which follow the target's split."
         ),
+    )
+    draft_cpu_moe_offload_layers: Optional[int] = Field(
+        0,
+        description=(
+            "Like cpu_moe_offload_layers, but for the draft model or MTP head\n"
+            "(default: 0). The drafter stays entirely in VRAM unless given CPU\n"
+            "settings of its own. Mutually exclusive with\n"
+            "draft_cpu_moe_split_experts; not supported with tensor parallelism."
+        ),
+        ge=0,
+    )
+    draft_cpu_moe_split_experts: Optional[int] = Field(
+        0,
+        description=(
+            "Like cpu_moe_split_experts, but for the draft model or MTP head\n"
+            "(default: 0), counted against the drafter's own number of routed\n"
+            "experts per layer, which needn't match the main model's. Mutually\n"
+            "exclusive with draft_cpu_moe_offload_layers; not supported with\n"
+            "tensor parallelism."
+        ),
+        ge=0,
+    )
+    draft_cpu_moe_threads: Optional[int] = Field(
+        None,
+        description=(
+            "Worker thread count for the drafter's CPU MoE inference (default:\n"
+            "None, the main model's cpu_moe_threads). The drafter runs its own\n"
+            "worker, so with both models offloading, the two counts together\n"
+            "should not exceed the physical cores."
+        ),
+        ge=1,
     )
     draft_num_tokens: Optional[int] = Field(
         None,

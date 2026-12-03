@@ -390,12 +390,22 @@ class ExllamaV3Container:
         if cpu_moe_pinned_arena is not None:
             self.config.infer_params.moe_cpu_pinned_arena = cpu_moe_pinned_arena
         if getattr(self.config.infer_params, "moe_cpu_pinned_arena", False):
-            if self.config.infer_params.moe_cpu_offload or self.config.infer_params.moe_cpu_split:
+            # The drafter's worker uses the arena too (see configure_draft_cpu_moe)
+            draft_cpu_args = unwrap(kwargs.get("draft_model"), {})
+            draft_offloads = draft_cpu_args.get("draft_mode") != "disabled" and (
+                draft_cpu_args.get("draft_cpu_moe_offload_layers")
+                or draft_cpu_args.get("draft_cpu_moe_split_experts")
+            )
+            if (
+                self.config.infer_params.moe_cpu_offload
+                or self.config.infer_params.moe_cpu_split
+                or draft_offloads
+            ):
                 xlogger.info("Using a pinned expert arena for CPU MoE (cpu_moe_pinned_arena).")
             elif cpu_moe_pinned_arena:
                 xlogger.warning(
-                    "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers "
-                    "or cpu_moe_split_experts."
+                    "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers, "
+                    "cpu_moe_split_experts or their draft_* counterparts."
                 )
 
         # Load an n-gram embedding table (PLE models) fully into system RAM
@@ -503,14 +513,17 @@ class ExllamaV3Container:
                 self.draft_model = Model.from_config(self.draft_config)
                 xlogger.info(f"Using draft model: {str(draft_model_path.resolve())}")
 
-                # Such a drafter loads inside the target's load, next to the
-                # layers it reads, so it has no split of its own
-                if self.draft_model.caps.get("load_with_target") and self.draft_gpu_split:
-                    xlogger.warning(
-                        "draft_gpu_split is ignored for this draft model, which loads "
-                        "alongside its target model."
-                    )
-                    self.draft_gpu_split = []
+            # Such a drafter (a Gemma4 assistant, Hy4-Flash's MTP head) loads
+            # inside the target's load, next to the layers it reads, so it has
+            # no split of its own
+            if self.draft_model.caps.get("load_with_target") and self.draft_gpu_split:
+                xlogger.warning(
+                    "draft_gpu_split is ignored for this draft model, which loads "
+                    "alongside its target model."
+                )
+                self.draft_gpu_split = []
+
+            self.configure_draft_cpu_moe(draft_args, kwargs)
         else:
             self.draft_model = None
             self.draft_cache = None
@@ -945,6 +958,56 @@ class ExllamaV3Container:
         xlogger.info(f"Response parsing: {summary}")
 
         return self
+
+    def configure_draft_cpu_moe(self, draft_args: dict, kwargs: dict):
+        """
+        CPU MoE settings of the drafter, separate from the main model's since
+        exllamav3 1.6.8: the drafter wants low latency, and its layers needn't
+        have as many routed experts as the target's. It stays in VRAM unless
+        given settings of its own. An MTP head shares the main model's config
+        and reads the draft_* fields there; a draft model has a config of its
+        own, whose main-model fields are its settings.
+        """
+
+        layers = unwrap(draft_args.get("draft_cpu_moe_offload_layers"), 0)
+        split = unwrap(draft_args.get("draft_cpu_moe_split_experts"), 0)
+        threads = unwrap(draft_args.get("draft_cpu_moe_threads"), kwargs.get("cpu_moe_threads"))
+
+        if layers and split:
+            raise ValueError(
+                "draft_cpu_moe_split_experts and draft_cpu_moe_offload_layers are "
+                "mutually exclusive: the split offloads part of every MoE layer "
+                "instead of whole layers."
+            )
+        if (layers or split) and unwrap(kwargs.get("tensor_parallel"), False):
+            raise ValueError("The draft CPU MoE options are not supported with tensor parallelism.")
+        if (layers or split) and self.draft_model.caps.get("load_with_target"):
+            xlogger.warning(
+                "The draft CPU MoE options are ignored for this draft model, which "
+                "loads alongside its target model."
+            )
+            layers = split = 0
+
+        params = self.draft_config.infer_params
+        if self.draft_config is self.config:
+            params.draft_moe_cpu_offload = layers
+            params.draft_moe_cpu_split = split
+            if threads is not None:
+                params.draft_moe_cpu_threads = threads
+        else:
+            # Set even when 0, so the EXL3_MOE_CPU_* environment defaults meant
+            # for the main model don't carry over to the draft model
+            params.moe_cpu_offload = layers
+            params.moe_cpu_split = split
+            if threads is not None:
+                params.moe_cpu_threads = threads
+
+        if layers:
+            xlogger.info(f"Running {layers} MoE layers of the draft model on the CPU.")
+        elif split:
+            xlogger.info(
+                f"Running {split} routed experts per MoE layer of the draft model on the CPU."
+            )
 
     @property
     def draft_loads_separately(self) -> bool:

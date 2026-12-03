@@ -237,7 +237,7 @@ def entrypoint(
 
         # Exit cleanly on an outdated engine instead of printing a traceback
         try:
-            check_package_version("exllamav3", "1.6.6")
+            check_package_version("exllamav3", "1.6.8")
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from None
 

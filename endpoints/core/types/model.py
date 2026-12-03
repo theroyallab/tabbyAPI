@@ -129,6 +129,9 @@ class DraftModelLoadRequest(_WarnOnUnknownFields):
         default_factory=list,
         examples=[[24.0, 20.0]],
     )
+    draft_cpu_moe_offload_layers: Optional[int] = Field(default=None, ge=0)
+    draft_cpu_moe_split_experts: Optional[int] = Field(default=None, ge=0)
+    draft_cpu_moe_threads: Optional[int] = Field(default=None, ge=1)
 
 
 class ModelLoadRequest(_WarnOnUnknownFields):

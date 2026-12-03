@@ -420,10 +420,27 @@ draft_model:
   draft_cache_mode: FP16
 
   # Array of VRAM sizes to split between GPUs, in GB (default: []).
-  # If this isn't filled in, the draft model is autosplit.
-  # Ignored for draft models that load alongside their target model
-  # (e.g. Gemma4 assistant drafters), which follow the target's split.
+  # If this isn't filled in, the draft model is autosplit. A 0 leaves that GPU out, so
+  # e.g. [0, 0, 8] puts the drafter on the third GPU alone. Applies to draft models and
+  # MTP heads alike. Ignored for drafters that load alongside their target model
+  # (e.g. Gemma4 assistant drafters, Hy4-Flash's MTP head), which follow the target's split.
   draft_gpu_split: []
+
+  # Like cpu_moe_offload_layers, but for the draft model or MTP head (default: 0).
+  # The drafter stays entirely in VRAM unless given CPU settings of its own.
+  # Mutually exclusive with draft_cpu_moe_split_experts; not supported with tensor parallelism.
+  draft_cpu_moe_offload_layers:
+
+  # Like cpu_moe_split_experts, but for the draft model or MTP head (default: 0), counted
+  # against the drafter's own number of routed experts per layer, which needn't match the
+  # main model's. Mutually exclusive with draft_cpu_moe_offload_layers; not supported with
+  # tensor parallelism.
+  draft_cpu_moe_split_experts:
+
+  # Worker thread count for the drafter's CPU MoE inference (default: None, the main model's
+  # cpu_moe_threads). The drafter runs its own worker, so with both models offloading, the
+  # two counts together should not exceed the physical cores.
+  draft_cpu_moe_threads:
 
   # Number of tokens to draft per iteration (default: draft model default)
   draft_num_tokens:
