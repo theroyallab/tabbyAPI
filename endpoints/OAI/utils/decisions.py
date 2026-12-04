@@ -27,13 +27,13 @@ concurrently; the engine batches their prefills and the page cache shares the
 state they all start with.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-import torch
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from common import model
 from common.networking import request_tag
@@ -61,6 +61,9 @@ from endpoints.OAI.types.decisions import (
     SystemOneUsage,
 )
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
+
+if TYPE_CHECKING:
+    import torch
 
 #: A choice labels its options A to Z in order
 LABELS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -361,6 +364,9 @@ def read_logits(logits: torch.Tensor, groups: List[List[int]]) -> Tuple[List[flo
     probability is the sum over its tokens; the softmax over labels gives the
     reported probabilities, label_mass their total over the vocabulary.
     """
+
+    # Imported here so the module loads without torch (e.g. export-openapi)
+    import torch
 
     row = logits.detach().to(torch.float32).reshape(-1, logits.shape[-1])[0]
     logprobs = torch.log_softmax(row, dim=-1)
