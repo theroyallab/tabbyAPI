@@ -3,8 +3,9 @@
 # kernel driver, with /dev/kfd and /dev/dri passed into the container.
 FROM ubuntu:24.04
 
-# The GPU target(s) the image is built for, space-separated: the per-chip torch
-# device packages (torch's device code plus the ROCm libraries' code objects).
+# The GPU target(s) the image is built for, space-separated: torch's per-chip device
+# extras (torch's device code, the ROCm libraries' code objects and the aotriton
+# kernels for torch's SDPA).
 #   gfx1100 / gfx1101 / gfx1102   RDNA3 discrete (Radeon RX 7900 / 7800, 7700 / 7600)
 #   gfx1200 / gfx1201             RDNA4 (Radeon RX 9060 / 9070)
 #   gfx1030 / gfx1031 / gfx1032   RDNA2 discrete (Radeon RX 6000)
@@ -46,12 +47,13 @@ WORKDIR /app
 # Get requirements
 COPY pyproject.toml .
 
-# Install the rocm group: torch and the ROCm runtime from AMD's indexes, the
-# device package for each target, and the exllamav3 ROCm wheel.
+# Install the rocm group: torch and the ROCm runtime from AMD's indexes, torch's
+# device extra for each target (one requirement, e.g. torch[device-gfx1100,device-gfx1201]),
+# and the exllamav3 ROCm wheel.
 # The image is large: the ROCm libraries alone are several gigabytes.
 RUN pip install --no-cache-dir \
       --extra-index-url "$ROCM_TORCH_INDEX_URL" --extra-index-url "$ROCM_CORE_INDEX_URL" \
-      .[rocm] $(for t in $ROCM_TARGETS; do echo "amd-torch-device-$t"; done)
+      .[rocm] "torch[$(echo $ROCM_TARGETS | sed 's/[^ ][^ ]*/device-&/g; s/ /,/g')]"
 
 # Optionally install the embeddings stack (infinity-emb, sentence-transformers)
 # with --build-arg EXTRAS=1 (disabled by default). torch is pinned through a
