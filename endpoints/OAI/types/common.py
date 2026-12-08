@@ -113,6 +113,17 @@ class CommonCompletionRequest(BaseSamplerRequest):
         ),
     )
 
+    cache_salt: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description=(
+            "Optional tenant/namespace salt mixed into prefix cache hashing "
+            "(vLLM-compatible). Requests with different salts never share cached "
+            "KV pages or recurrent checkpoints. Excluded from serialization/logs."
+        ),
+    )
+
     # Extra OAI request stuff
     best_of: Optional[int] = Field(
         description="Not parsed. Only used for OAI compliance.", default=None

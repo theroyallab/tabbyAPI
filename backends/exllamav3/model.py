@@ -2685,6 +2685,7 @@ class ExllamaV3Container:
                 return_logits=return_logits,
                 max_rq_tokens=max_rq_tokens,
                 stop_on_loop=bool(params.loop_detect),
+                cache_salt=getattr(params, "cache_salt", None),
                 filters=(
                     []
                     if in_reasoning and not (phases.engine_trigger or phases.gated)
