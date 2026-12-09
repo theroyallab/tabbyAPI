@@ -25,7 +25,8 @@ body:
     label: GPU Library
     description: Ex. CUDA, ROCm
     options:
-      - CUDA 12.x
+      - CUDA 13
+      - CUDA 12
       - CUDA 11.8
       - AMD ROCm
   validations:
