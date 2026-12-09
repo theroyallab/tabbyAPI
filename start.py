@@ -34,13 +34,15 @@ ROCM_INDEX_URLS = [
 
 def rocm_device_package(target: str) -> str:
     """
-    The per-GPU torch device package, e.g. gfx1100 -> amd-torch-device-gfx1100. It
-    holds torch's device code for that chip and pulls in the ROCm libraries' code
-    objects (rocm-sdk-device-*), which exllamav3's hipBLAS path needs. One per chip
-    on a box with several different AMD GPUs.
+    torch's per-GPU device extra, e.g. gfx1100 -> torch[device-gfx1100]. It installs
+    torch's device code for that chip (amd-torch-device-gfx1100), the ROCm libraries'
+    code objects (rocm-sdk-device-*, which exllamav3's hipBLAS path needs) and the
+    sub-family package with the aotriton kernels for torch's flash / memory-efficient
+    SDPA (amd-torch-device-gfx110x). Naming amd-torch-device-gfx1100 alone misses the
+    latter. One per chip on a box with several different AMD GPUs.
     """
 
-    return f"amd-torch-device-{target.lower()}"
+    return f"torch[device-{target.lower()}]"
 
 
 def detect_amd_gpu_targets() -> List[str]:
