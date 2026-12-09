@@ -16,7 +16,10 @@ class DownloadRequest(BaseModel):
     token: Optional[str] = None
     include: List[str] = Field(default_factory=_generate_include_list)
     exclude: List[str] = Field(default_factory=list)
-    chunk_limit: Optional[int] = None
+    chunk_limit: Optional[int] = Field(
+        default=None,
+        description="Ignored. Accepted for compatibility with the earlier downloader.",
+    )
     timeout: Optional[int] = None
 
 

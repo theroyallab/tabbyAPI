@@ -78,8 +78,18 @@ def add_subcommands(parser: argparse.ArgumentParser):
     download_parser.add_argument(
         "--token", type=str, help="HuggingFace access token for private repos"
     )
-    download_parser.add_argument("--include", type=str, help="Glob pattern of files to include")
-    download_parser.add_argument("--exclude", type=str, help="Glob pattern of files to exclude")
+    download_parser.add_argument(
+        "--include",
+        type=str,
+        action="append",
+        help="Glob pattern of files to include. Repeat the flag for several patterns",
+    )
+    download_parser.add_argument(
+        "--exclude",
+        type=str,
+        action="append",
+        help="Glob pattern of files to exclude. Repeat the flag for several patterns",
+    )
 
     # Calls openapi action
     openapi_export_parser = actions_subparsers.add_parser(

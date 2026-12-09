@@ -45,7 +45,7 @@ async def hf_repo_download(
     token: Optional[str],
     include: Optional[List[str]],
     exclude: Optional[List[str]],
-    chunk_limit: Optional[float] = None,
+    chunk_limit: Optional[float] = None,  # Ignored, kept for API compatibility
     timeout: Optional[int] = None,
     repo_type: Optional[str] = "model",
 ):
