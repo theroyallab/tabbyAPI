@@ -27,7 +27,6 @@ body:
     options:
       - CUDA 13
       - CUDA 12
-      - CUDA 11.8
       - AMD ROCm
   validations:
     required: true
@@ -36,6 +35,8 @@ body:
   attributes:
     label: Python version
     options:
+      - '3.14'
+      - '3.13'
       - '3.12'
       - '3.11'
       - '3.10'
