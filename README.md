@@ -57,7 +57,7 @@ For a step-by-step guide, choose the format that works best for you:
 
 ### Quick start
 
-You need git, Python 3.10 to 3.14 (3.12 or newer for AMD) and an NVIDIA GPU, or an AMD Radeon GPU on Linux. Then:
+You need git, Python 3.10 to 3.14 (3.12 or newer for AMD) and an NVIDIA GPU, or an AMD Radeon GPU on Linux. On Python 3.14, NVIDIA GPUs use CUDA 13, which needs driver 580 or newer; with an older driver, use Python 3.13 or older. Then:
 
 ```sh
 git clone https://github.com/theroyallab/tabbyAPI
@@ -68,7 +68,7 @@ cd tabbyAPI
 
 On Windows, use `start.bat` instead of `./start.sh`.
 
-- The first run creates a virtual environment, detects your GPU (NVIDIA: CUDA, AMD: ROCm, including the GPU target) and installs PyTorch and ExLlamaV3 for it. It asks only if it can't detect the GPU. It also creates `config.yml` from `config_sample.yml`.
+- The first run creates a virtual environment, detects your GPU (NVIDIA: CUDA 12, or CUDA 13 on Python 3.14; AMD: ROCm, including the GPU target) and installs PyTorch and ExLlamaV3 for it. It asks only if it can't detect the GPU. It also creates `config.yml` from `config_sample.yml`.
 - `download` saves a model from Hugging Face to `models/<repo name>`. `turboderp/LFM2.5-8B-A1B-exl3` is just a small example (about 5 GB). Most EXL3 repos have one branch per size, selected with `--revision`; pick one whose files fit into your VRAM with some room left for the cache.
 - `--model-name` loads that folder from `models/` and starts the server on `http://127.0.0.1:5000`. The console shows your API key and a link to the built-in chat client, which already includes the key: open it in a browser. Any OpenAI-compatible client works with the base URL `http://127.0.0.1:5000/v1` and that key.
 - To load the model on every start, set `model_name` in the `model` section of `config.yml` instead of passing `--model-name`. With several GPUs, `tensor_parallel: true` in the same section splits the model across them.

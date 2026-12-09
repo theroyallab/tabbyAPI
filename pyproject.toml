@@ -117,10 +117,10 @@ rocm = [
     # ROCm needed, only the kernel driver. These resolve from AMD's indexes
     # (stable.repo.amd.com/rocm/pytorch/whl-next and .../rocm/core/whl-next), which
     # start.py and docker/Dockerfile.rocm pass on the command line (pyproject can't carry
-    # an index URL), together with a per-GPU amd-torch-device-gfxNNNN package. The indexes
-    # also carry newer lines, so everything is pinned. The torch pinned here is the AMD
-    # build the exllamav3 ROCm wheels are built against; bump the two together. Linux
-    # only; Windows ROCm stays on a JIT build of exllamav3 for now.
+    # an index URL), together with torch's per-GPU device extra (torch[device-gfxNNNN]).
+    # The indexes also carry newer lines, so everything is pinned. The torch pinned here
+    # is the AMD build the exllamav3 ROCm wheels are built against; bump the two
+    # together. Linux only; Windows ROCm stays on a JIT build of exllamav3 for now.
     "torch == 2.13.0+rocm10.0.0 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "rocm[libraries] == 10.0.0 ; platform_system == 'Linux' and platform_machine == 'x86_64'",
     # Triton: torch's own pin pulls in the matching ROCm build. flash-linear-attention is
