@@ -15,15 +15,17 @@ from common.tabby_config import config
 
 DEBUG_LOG_DIR = Path("logs/debug")
 
-SENSITIVE_HEADERS = {
+# Headers that carry credentials
+CREDENTIAL_HEADERS = {
     "authorization",
     "cookie",
-    "host",
     "set-cookie",
-    "user-agent",
     "x-admin-key",
     "x-api-key",
 }
+
+# Debug logs are meant to be shared, so they also leave out where they came from
+SENSITIVE_HEADERS = CREDENTIAL_HEADERS | {"host", "user-agent"}
 
 SENSITIVE_KEYS = {
     "admin_key",
@@ -54,13 +56,10 @@ def redact_sensitive_values(value: Any) -> Any:
     return value
 
 
-def redact_headers(headers) -> dict:
-    """Return request headers with credential-bearing values removed."""
+def redact_headers(headers, names=SENSITIVE_HEADERS) -> dict:
+    """Return request headers with the values of the named headers removed."""
 
-    return {
-        key: "[REDACTED]" if key.lower() in SENSITIVE_HEADERS else value
-        for key, value in headers.items()
-    }
+    return {key: "[REDACTED]" if key.lower() in names else value for key, value in headers.items()}
 
 
 async def write_chat_completion_request_log(request: Request, body: dict) -> Path | None:

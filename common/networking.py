@@ -275,19 +275,35 @@ def request_tag(request: Request) -> str:
 async def log_request(request: Request):
     """FastAPI depends to log a request to the user."""
 
-    log_message = [f"{request_tag(request)} {request.method} request (ID {request.state.id}):"]
+    # Imported here: debug_requests imports this module
+    from common.debug_requests import (
+        CREDENTIAL_HEADERS,
+        redact_headers,
+        redact_sensitive_values,
+    )
 
+    # Keep API keys, admin keys and tokens (e.g. a download's HF token) out of
+    # the log, and out of Seq, which used to get the raw ASGI scope
+    headers = redact_headers(request.headers, CREDENTIAL_HEADERS)
+    log_extra = {
+        "id": request.state.id,
+        "method": request.method,
+        "url": str(request.url),
+        "headers": headers,
+    }
+
+    log_message = [f"{request_tag(request)} {request.method} request (ID {request.state.id}):"]
     log_message.append(f"URL: {request.url}")
-    log_message.append(f"Headers: {dict(request.headers)}")
+    log_message.append(f"Headers: {headers}")
 
     if request.method != "GET":
         body_bytes = await request.body()
         if body_bytes:
-            body = json.loads(body_bytes.decode("utf-8"))
+            body = redact_sensitive_values(json.loads(body_bytes.decode("utf-8")))
+            log_extra["body"] = body
+            log_message.append(f"Body: {body}")
 
-            log_message.append(f"Body: {dict(body)}")
-
-    xlogger.info("Request", dict(request), details="\n".join(log_message))
+    xlogger.info("Request", log_extra, details="\n".join(log_message))
 
 
 def get_global_depends():
