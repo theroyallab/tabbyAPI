@@ -957,12 +957,35 @@ async function poll() {
       const data = await (await api("/v1/status")).json();
       const t = performance.now() / 1000;
       const last = state.lastCounters;
+      const isPrefilling = (data.jobs || []).some(j => j.stage === "prefill" || j.stage === "resuming");
       if (last && t > last.t) {
         const dt = t - last.t;
+        const dPrefill = Math.max(data.prefilled_tokens - last.prefilled, 0);
+        let prefillRate = dPrefill / dt;
+        // Prefill reports in whole chunks (e.g. +4096 every ~3s), which otherwise plots
+        // as 8,000+ T/s spikes surrounded by zeros. Spread each chunk's delta evenly across
+        // the polling slots elapsed since prefill started / last chunk landed.
+        if (dPrefill > 0 && state.prefillSpanStart != null && t > state.prefillSpanStart) {
+          const spanDt = t - state.prefillSpanStart;
+          if (spanDt > dt * 1.2 && spanDt <= 30) {
+            prefillRate = dPrefill / spanDt;
+            for (let i = state.history.length - 1; i >= 0; i--) {
+              if (state.history[i].t <= state.prefillSpanStart) break;
+              if (state.history[i].prefill === 0) state.history[i].prefill = prefillRate;
+            }
+          }
+          state.prefillSpanStart = isPrefilling ? t : null;
+        } else if (dPrefill === 0) {
+          if (isPrefilling) {
+            if (state.prefillSpanStart == null) state.prefillSpanStart = last.t;
+          } else {
+            state.prefillSpanStart = null;
+          }
+        }
         state.history.push({
           t,
           gen: Math.max(data.generated_tokens - last.generated, 0) / dt,
-          prefill: Math.max(data.prefilled_tokens - last.prefilled, 0) / dt,
+          prefill: prefillRate,
         });
         while (state.history.length && t - state.history[0].t > HISTORY_SECONDS) state.history.shift();
       }

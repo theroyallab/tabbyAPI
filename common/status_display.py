@@ -41,6 +41,7 @@ class JobStatus:
     prefill_tokens: int = 0
     gen_tokens: int = 0
     created: float = field(default_factory=time.monotonic)
+    started_at: float = 0.0
     samples: deque = field(default_factory=deque)
     first_generated: float = 0.0
     last_generated: float = 0.0
@@ -82,6 +83,8 @@ class JobStatus:
             return
 
         self.stage = "prefill"
+        if not self.started_at:
+            self.started_at = time.monotonic()
         self.cached_tokens = cached_tokens
         self.prefill_tokens = cached_tokens
         self._changed()
@@ -94,6 +97,8 @@ class JobStatus:
             return
 
         self.stage = "prefill"
+        if not self.started_at:
+            self.started_at = time.monotonic()
         self.prefill_tokens = max(self.prefill_tokens, progress)
         self._changed()
 
