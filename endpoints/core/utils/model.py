@@ -289,6 +289,8 @@ LOAD_OPTION_GROUPS = [
             "recurrent_state_fp32",
             "max_batch_size",
             "chunk_size",
+            "shared_chunk_size",
+            "prefill_cooldown",
             "output_chunking",
             "recurrent_checkpoint_interval",
             "recurrent_checkpoint_interval_pp",
