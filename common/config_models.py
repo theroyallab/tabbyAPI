@@ -424,6 +424,27 @@ class ModelConfig(BaseConfigModel):
         ),
         gt=0,
     )
+    shared_chunk_size: Optional[int] = Field(
+        None,
+        description=(
+            "Prefill chunk size while other jobs are generating (default: None, "
+            "which selects half of chunk_size rounded up to 256).\n"
+            "Set equal to chunk_size with prefill_cooldown: 0 to disable prefill throttling.\n"
+            "Used by EXL3 models only."
+        ),
+        multiple_of=256,
+        gt=0,
+    )
+    prefill_cooldown: Optional[int] = Field(
+        None,
+        description=(
+            "Decode iterations to wait between prefill passes while other jobs are generating "
+            "(default: None, engine default 4).\n"
+            "Set to 0 to allow prefill on every iteration.\n"
+            "Used by EXL3 models only."
+        ),
+        ge=0,
+    )
     output_chunking: Optional[bool] = Field(
         True,
         description=(
