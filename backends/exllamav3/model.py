@@ -1767,6 +1767,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        prompt_ids: Optional[torch.Tensor] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """
         Generates a response iteratively (streaming) for a given prompt.
@@ -1821,6 +1822,7 @@ class ExllamaV3Container:
                 channel_parser=channel_parser,
                 label=label,
                 return_logits=return_logits,
+                prompt_ids=prompt_ids,
             ):
                 yield generation_chunk
         finally:
@@ -2455,6 +2457,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        prompt_ids: Optional[torch.Tensor] = None,
     ):
         """
         Create generator function for prompt completion.
@@ -2512,15 +2515,18 @@ class ExllamaV3Container:
         stop_conditions += self.config.eos_token_id_list
         stop_conditions = list(set(stop_conditions))
 
-        input_ids = [
-            self.encode_prompt(
-                prompt,
-                add_bos=add_bos_token,
-                encode_special_tokens=True,
-                embeddings=mm_embeddings_content,
-            )
-            for prompt in prompts
-        ]
+        if prompt_ids is not None:
+            input_ids = [prompt_ids]
+        else:
+            input_ids = [
+                self.encode_prompt(
+                    prompt,
+                    add_bos=add_bos_token,
+                    encode_special_tokens=True,
+                    embeddings=mm_embeddings_content,
+                )
+                for prompt in prompts
+            ]
 
         # The first index will always be the positive prompt
         context_len = input_ids[0].size(dim=-1)

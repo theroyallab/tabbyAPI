@@ -29,6 +29,10 @@ from common.networking import (
     DisconnectHandler,
 )
 from common.utils import unwrap
+from endpoints.OAI.utils.turn_token_cache import (
+    resolve_exact_prompt_ids,
+    turn_token_cache,
+)
 from endpoints.OAI.types.chat_completion import (
     REASONING_FIELDS,
     ChatCompletionLogprobs,
@@ -823,6 +827,7 @@ async def _chat_stream_collector(
     streaming_mode: bool = True,
     disconnect_handler: DisconnectHandler = None,
     label: Optional[str] = None,
+    prompt_ids=None,
 ):
     """
     Starts a request on the backend and collects generations while tracking phase, for a single
@@ -926,8 +931,9 @@ async def _chat_stream_collector(
     # reasoning (the grammar allows it); the client gets the JSON alone
     strip_content_lead = bool(params.json_schema)
 
-    # Collect logprobs
+    # Collect logprobs & exact generated token IDs for turn-level prefix reuse
     collected_logprobs = []
+    collected_token_ids: list[int] = []
 
     try:
         new_generation = mc.stream_generate(
@@ -939,6 +945,7 @@ async def _chat_stream_collector(
             reasoning_phase=phase_applied,
             channel_parser=channel_parser,
             label=label,
+            prompt_ids=prompt_ids,
         )
         generation = {"index": task_idx}
         async for generation in new_generation:
@@ -952,6 +959,9 @@ async def _chat_stream_collector(
 
             text = generation.get("text", "")
             finish_reason = generation.get("finish_reason")
+            chunk_tids = generation.get("token_ids")
+            if chunk_tids:
+                collected_token_ids.extend(chunk_tids)
 
             events = parser.feed(text) if text else []
             if finish_reason:
@@ -1045,6 +1055,52 @@ async def _chat_stream_collector(
 
             # End
             if finish_reason:
+                if (
+                    finish_reason in ("stop", "tool_calls")
+                    and collected_token_ids
+                    and not params.continue_final_message
+                    and not (
+                        mm_embeddings is not None
+                        and getattr(mm_embeddings, "content", None)
+                        and getattr(mc, "inkling", False)
+                    )
+                ):
+                    try:
+                        if prompt_ids is not None:
+                            p_ids_list = prompt_ids.flatten().tolist()
+                        else:
+                            add_bos = (
+                                params.add_bos_token
+                                if params.add_bos_token is not None
+                                else mc.hf_model.add_bos_token()
+                            )
+                            add_bos = bool(
+                                add_bos and getattr(mc, "bos_token_id", None) is not None
+                            )
+                            p_ids_list = (
+                                mc.encode_prompt(
+                                    prompt,
+                                    add_bos=add_bos,
+                                    encode_special_tokens=True,
+                                    embeddings=(mm_embeddings.content if mm_embeddings else []),
+                                )
+                                .flatten()
+                                .tolist()
+                            )
+                        parsed_tools = (
+                            _parse_tool_calls(full_tool, tool_format, label, param_types)
+                            if full_tool
+                            else None
+                        )
+                        turn_token_cache.record(
+                            prompt_ids=p_ids_list,
+                            generated_ids=collected_token_ids,
+                            content=full_content,
+                            reasoning=full_reasoning,
+                            tool_calls=parsed_tools,
+                        )
+                    except Exception as _rec_err:
+                        xlogger.debug(f"Exact-token turn cache record skipped: {_rec_err}")
                 break
 
         # In non-streaming mode, return everything as a single result
@@ -1096,6 +1152,11 @@ async def stream_generate_chat_completion(
         # Determine if we're streaming content or reasoning_content to start with
         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
 
+        # Replay exact generated token IDs for prior assistant turns when available
+        exact_prompt_ids = await resolve_exact_prompt_ids(
+            data, prompt, embeddings, model.container, format_messages_with_template
+        )
+
         # For aggregating usage
         usage_stats_list = []
 
@@ -1119,6 +1180,7 @@ async def stream_generate_chat_completion(
                     streaming_mode=True,
                     disconnect_handler=disconnect_handler,
                     label=_gen_label(request, "chat/completions", data.n, idx, True),
+                    prompt_ids=exact_prompt_ids,
                 )
             )
             gen_tasks.append(gen_task)
@@ -1222,6 +1284,11 @@ async def generate_chat_completion(
         # Determine if we're generating content or reasoning_content to start with
         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
 
+        # Replay exact generated token IDs for prior assistant turns when available
+        exact_prompt_ids = await resolve_exact_prompt_ids(
+            data, prompt, embeddings, model.container, format_messages_with_template
+        )
+
         # Create a stream collector for each choice
         for idx in range(0, data.n):
             task_gen_params = data.model_copy(deep=True)
@@ -1238,6 +1305,7 @@ async def generate_chat_completion(
                     streaming_mode=False,
                     disconnect_handler=disconnect_handler,
                     label=_gen_label(request, "chat/completions", data.n, idx, False),
+                    prompt_ids=exact_prompt_ids,
                 )
             )
             gen_tasks.append(gen_task)
