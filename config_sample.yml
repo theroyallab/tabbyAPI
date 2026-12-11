@@ -81,6 +81,11 @@ logging:
   # The log files under logs/ always carry full timestamps.
   log_timestamps: true
 
+  # Enable API request/response logging (default: True).
+  # When false, the /v1/status job text endpoint returns 403 instead of
+  # the generated text and prompt.
+  log_api: true
+
   # Print the API and admin keys to the console at startup (default: True).
   # Set to false to log only how many keys api_tokens.yml holds, for consoles or log
   # files that others can read. The web UI links printed at startup then leave out the

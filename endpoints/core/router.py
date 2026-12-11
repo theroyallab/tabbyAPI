@@ -396,6 +396,10 @@ async def status_job_text(request_id: str, offset: int = 0, prompt: bool = False
     last text_length as the offset gets only the new text.
     """
 
+    if not config.logging.log_api:
+        raise HTTPException(status_code=403, detail="Message logging is disabled")
+
+
     job = status_display.find_job(request_id)
     if job is None:
         raise HTTPException(404, f"No job {request_id} is running or finished recently.")
