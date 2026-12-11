@@ -164,6 +164,14 @@ class LoggingConfig(BaseConfigModel):
             "The log files under logs/ always carry full timestamps."
         ),
     )
+    log_api: Optional[bool] = Field(
+        True,
+        description=(
+            "Enable API request/response logging (default: True).\n"
+            "When False, the /v1/status job text endpoint returns 403 instead of "
+            "the generated text and prompt."
+        ),
+    )
     log_auth_keys: Optional[bool] = Field(
         True,
         description=(
