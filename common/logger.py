@@ -143,19 +143,29 @@ UVICORN_LOG_CONFIG = {
 }
 
 
+def _diagnose_from_env() -> bool:
+    """Whether tracebacks show variable values: off unless LOGURU_DIAGNOSE is set
+    to a true value, for local debugging only."""
+
+    value = os.environ.get("LOGURU_DIAGNOSE", "").strip().lower()
+    return value in ("1", "true", "yes", "y", "on")
+
+
 def setup_logger():
     """Bootstrap the logger."""
 
     logger.remove()
 
-    # diagnose=False keeps variable values out of tracebacks. Otherwise an
-    # exception logs the request's prompt and images regardless of the
-    # logging.log_prompt and logging.log_requests options.
+    # Variable values stay out of tracebacks unless LOGURU_DIAGNOSE asks for
+    # them. Otherwise an exception logs the request's prompt and images
+    # regardless of the logging.log_prompt and logging.log_requests options.
+    diagnose = _diagnose_from_env()
+
     logger.add(
         _console_sink,
         level=LOG_LEVEL,
         format="{message}",
-        diagnose=False,
+        diagnose=diagnose,
     )
     # Add file logging
     logger.add(
@@ -165,7 +175,7 @@ def setup_logger():
         rotation="20 MB",  # Rotate file when it reaches 20MB
         retention="1 week",  # Keep logs for 1 week
         compression="zip",  # Compress rotated log
-        diagnose=False,
+        diagnose=diagnose,
     )
 
 
