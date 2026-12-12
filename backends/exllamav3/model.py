@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import gc
+import inspect
 import pathlib
 import re
 import time
@@ -168,6 +169,16 @@ def engine_supports_disk_cache() -> bool:
     return hasattr(Generator, "flush_cache_to_disk")
 
 
+def engine_supports_sparse_kv_sysmem() -> bool:
+    """
+    Whether the installed engine can keep sparse-attention (QSA/DSA) cache
+    layers in pinned system RAM (exllamav3 1.7.3). Checked by signature so a
+    development checkout of the engine qualifies regardless of its version.
+    """
+
+    return "sysmem_num_layers" in inspect.signature(Cache.__init__).parameters
+
+
 def disk_cache_kwargs(memory_config) -> dict:
     """
     The generator arguments for the persistent disk cache tier configured
@@ -288,6 +299,7 @@ class ExllamaV3Container:
     cache_size: int = 4096
     cache_mode: str = "FP16"
     recurrent_state_fp32: bool = False
+    sparse_kv_sysmem_layers: int = 0
     draft_cache_mode: str = "FP16"
     chunk_size: int = 2048
     shared_chunk_size: Optional[int] = None
@@ -699,7 +711,15 @@ class ExllamaV3Container:
         self.cache_mode = unwrap(kwargs.get("cache_mode"), cache_mode_default)
         self.recurrent_state_fp32 = unwrap(kwargs.get("recurrent_state_fp32"), False)
         xlogger.info(f"Recurrent state storage: {'fp32' if self.recurrent_state_fp32 else 'fp16'}")
+        self.sparse_kv_sysmem_layers = unwrap(kwargs.get("sparse_kv_sysmem_layers"), 0)
+        if self.sparse_kv_sysmem_layers and not engine_supports_sparse_kv_sysmem():
+            xlogger.warning(
+                "sparse_kv_sysmem_layers needs ExLlamaV3 1.7.3 or later; the installed "
+                "version keeps the whole cache in VRAM."
+            )
+            self.sparse_kv_sysmem_layers = 0
         self.cache = self.create_cache(self.cache_mode, self.model)
+        self.log_sparse_kv_sysmem()
 
         # Draft cache
         if self.use_draft_model:
@@ -1125,6 +1145,8 @@ class ExllamaV3Container:
             "recurrent_dtype": torch.float if self.recurrent_state_fp32 else torch.half,
         }
 
+        batch_draft_args.update(self.sparse_kv_sysmem_args(model))
+
         if split_cache_mode:
             draft_k_bits = int(split_cache_mode.group(1))
             draft_v_bits = int(split_cache_mode.group(2))
@@ -1144,6 +1166,32 @@ class ExllamaV3Container:
             )
 
         return cache
+
+    def sparse_kv_sysmem_args(self, model: Model) -> dict:
+        """
+        Cache arguments for keeping sparse-attention cache layers in system RAM.
+        With the option at 0 nothing is passed, so the engine's
+        EXL3_SPARSE_KV_SYSMEM_LAYERS environment variable still applies. A
+        drafter's cache always stays in VRAM, where drafting latency matters most.
+        """
+
+        if not engine_supports_sparse_kv_sysmem():
+            return {}
+        if model is not self.model:
+            return {"sysmem": False}
+        if self.sparse_kv_sysmem_layers > 0:
+            return {"sysmem_num_layers": self.sparse_kv_sysmem_layers}
+        return {}
+
+    def log_sparse_kv_sysmem(self):
+        offloaded = getattr(self.cache, "sysmem_num_layers", 0) or 0
+        if offloaded:
+            xlogger.info(f"Sparse attention cache: {offloaded} layers in system RAM")
+        elif self.sparse_kv_sysmem_layers > 0:
+            xlogger.warning(
+                "sparse_kv_sysmem_layers is set, but this model has no sparse attention "
+                "(QSA or DSA) cache layers to offload."
+            )
 
     def model_info(self) -> ModelCard:
         """

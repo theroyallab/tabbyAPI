@@ -292,6 +292,18 @@ class ModelConfig(BaseConfigModel):
             "Uses twice the state and checkpoint memory; scans compute in FP32 either way."
         ),
     )
+    sparse_kv_sysmem_layers: Optional[int] = Field(
+        0,
+        ge=0,
+        description=(
+            "Number of sparse attention cache layers to keep in pinned system RAM\n"
+            "instead of VRAM (default: 0). Only QSA and DSA layers qualify\n"
+            "(Qwen3.8-Flash-Next, DeepSeek-V4); other models ignore this. The first\n"
+            "N qualifying layers are offloaded; a large value such as 999 offloads all.\n"
+            "0 leaves it to the EXL3_SPARSE_KV_SYSMEM_LAYERS environment variable.\n"
+            "The draft model's cache stays in VRAM. Needs ExLlamaV3 1.7.3 or later."
+        ),
+    )
     tensor_parallel: Optional[bool] = Field(
         False,
         description=(

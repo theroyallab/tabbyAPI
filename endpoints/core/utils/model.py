@@ -287,6 +287,7 @@ LOAD_OPTION_GROUPS = [
             "cache_size",
             "cache_mode",
             "recurrent_state_fp32",
+            "sparse_kv_sysmem_layers",
             "max_batch_size",
             "chunk_size",
             "shared_chunk_size",
