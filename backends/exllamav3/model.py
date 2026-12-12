@@ -1972,7 +1972,7 @@ class ExllamaV3Container:
         self.active_job_ids[request_id] = jobs
         job_status = status_display.add_job(request_id, label, context_len)
         job_status.is_waiting = lambda: bool(jobs.jobs) and all(map(self._job_pending, jobs.jobs))
-        job_status.prompt = prompt
+        job_status.set_prompt(prompt)
 
         async def cancel_from_status():
             job_status.cancel_requested = True
@@ -2709,7 +2709,7 @@ class ExllamaV3Container:
         await disconnect_handler.add_cleanup_task(id(job), job.cancel, ())
         job_status = status_display.add_job(request_id, label, context_len)
         job_status.is_waiting = lambda: self._job_pending(job)
-        job_status.prompt = prompt
+        job_status.set_prompt(prompt)
 
         async def cancel_from_status():
             # Cancelling wakes the consumer below even while the job waits in

@@ -164,6 +164,15 @@ class LoggingConfig(BaseConfigModel):
             "The log files under logs/ always carry full timestamps."
         ),
     )
+    log_job_text: Optional[bool] = Field(
+        True,
+        description=(
+            "Keep the prompt and generated text of running and recent requests, so\n"
+            "the status page can show them with the admin key (default: True).\n"
+            "Set to False to keep neither. The status page still lists requests\n"
+            "with their progress and token counts."
+        ),
+    )
     log_auth_keys: Optional[bool] = Field(
         True,
         description=(

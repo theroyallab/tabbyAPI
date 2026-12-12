@@ -45,6 +45,13 @@ class StatusResponse(BaseModel):
         description="Time spent generating since startup, added up over jobs"
     )
     prefilled_tokens: int = Field(description="Prompt tokens processed since startup, not cached")
+    job_text: bool = Field(
+        default=True,
+        description=(
+            "Whether the server keeps requests' prompt and text for the status page "
+            "(logging.log_job_text)"
+        ),
+    )
     model: Optional[str] = Field(
         default=None,
         description=(

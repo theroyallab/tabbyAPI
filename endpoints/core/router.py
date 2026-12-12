@@ -23,7 +23,7 @@ from common.templating import PromptTemplate, get_all_templates
 from common.utils import unwrap
 from common.health import HealthManager
 from common.optional_dependencies import package_version_info
-from common.status_display import status_display
+from common.status_display import job_text_enabled, status_display
 from common.metrics import MetricsManager
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
 from endpoints.core.types.auth import AuthPermissionResponse
@@ -375,6 +375,7 @@ async def server_status(request: Request) -> StatusResponse:
     """
 
     snapshot = status_display.snapshot()
+    snapshot["job_text"] = job_text_enabled()
     container = model.container
     snapshot["model"] = (
         str(container.model_dir) if container and getattr(container, "loaded", False) else None
@@ -395,6 +396,11 @@ async def status_job_text(request_id: str, offset: int = 0, prompt: bool = False
     from the given offset on, and its prompt when asked for. Polling with the
     last text_length as the offset gets only the new text.
     """
+
+    if not job_text_enabled():
+        raise HTTPException(
+            403, "Request text isn't kept on this server (logging.log_job_text is off)."
+        )
 
     job = status_display.find_job(request_id)
     if job is None:

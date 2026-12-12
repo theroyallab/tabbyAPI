@@ -998,6 +998,8 @@ async function poll() {
 
       state.status = data;
       setPollState(true);
+      // A server that stopped keeping request text (restarted with the option off)
+      if (state.inspect && data.job_text === false) closeInspector();
       renderLive();
       if (state.inspect) await pollInspect();
     } catch (e) {
@@ -1227,15 +1229,16 @@ function jobRow(job, finished = false) {
   const speed = job.stage === "waiting" ? `waiting ${fmtDuration(job.waiting_for)}` : job.tokens_per_second ? `${fmtRate(job.tokens_per_second)} T/s` : "";
   const stage = finished ? job.finish_reason || "ended" : STAGE_LABELS[job.stage] || job.stage;
   const selected = state.inspect?.id === job.request_id;
-  // Reading a request's text needs the admin key
+  // Reading a request's text needs the admin key, and the server to keep it
   const admin = state.permission === "admin";
+  const inspectable = admin && state.status?.job_text !== false;
 
   return el(
     "div",
     {
-      class: `job stage-${finished ? "finished" : job.stage}` + (selected ? " selected" : "") + (admin ? " inspectable" : ""),
-      onclick: admin ? () => inspectJob(job.request_id) : undefined,
-      title: admin ? "Show this request's text" : undefined,
+      class: `job stage-${finished ? "finished" : job.stage}` + (selected ? " selected" : "") + (inspectable ? " inspectable" : ""),
+      onclick: inspectable ? () => inspectJob(job.request_id) : undefined,
+      title: inspectable ? "Show this request's text" : admin ? "This server doesn't keep request text" : undefined,
     },
     el("div", { class: "job-label" }, job.label),
     el("span", { class: `stage-badge stage-${finished ? `finish-${stage}` : job.stage}` }, stage),
@@ -1320,7 +1323,7 @@ function findJob(id) {
 }
 
 function inspectJob(id) {
-  if (state.inspect?.id === id || state.permission !== "admin") return;
+  if (state.inspect?.id === id || state.permission !== "admin" || state.status?.job_text === false) return;
   state.inspect = { id, text: "", length: 0, finished: false, prompt: null };
   $("inspector").hidden = false;
   $("inspect-text").textContent = "";

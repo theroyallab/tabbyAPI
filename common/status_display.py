@@ -30,6 +30,14 @@ HEIGHT_HOLD = 5.0
 RECENT_JOBS = 20
 
 
+def job_text_enabled() -> bool:
+    """Whether jobs keep their prompt and text for the status page."""
+
+    from common.tabby_config import config
+
+    return config.logging.log_job_text is not False
+
+
 @dataclass
 class JobStatus:
     """Progress of one generation job, updated from generator events."""
@@ -56,6 +64,8 @@ class JobStatus:
     # For the status page: the prompt and the text generated so far, kept as
     # chunks and joined when read
     request_id: str = ""
+    # False when logging.log_job_text is off: no prompt or text is kept
+    record_text: bool = True
     prompt: str = ""
     chunks: list = field(default_factory=list)
     text_length: int = 0
@@ -110,7 +120,13 @@ class JobStatus:
             self.samples.popleft()
         self._changed()
 
+    def set_prompt(self, prompt: str):
+        if self.record_text:
+            self.prompt = prompt
+
     def append_text(self, text: str):
+        if not self.record_text:
+            return
         self.chunks.append(text)
         self.text_length += len(text)
 
@@ -294,7 +310,11 @@ class StatusDisplay:
 
     def add_job(self, request_id: str, label: str, prompt_tokens: int) -> JobStatus:
         status = JobStatus(
-            label=label, prompt_tokens=prompt_tokens, on_change=self.refresh, request_id=request_id
+            label=label,
+            prompt_tokens=prompt_tokens,
+            on_change=self.refresh,
+            request_id=request_id,
+            record_text=job_text_enabled(),
         )
         self.jobs[request_id] = status
         self.refresh()
