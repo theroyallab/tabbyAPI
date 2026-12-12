@@ -290,6 +290,8 @@ class ExllamaV3Container:
     recurrent_state_fp32: bool = False
     draft_cache_mode: str = "FP16"
     chunk_size: int = 2048
+    shared_chunk_size: Optional[int] = None
+    prefill_cooldown: Optional[int] = None
     max_rq_tokens: Optional[int] = 2048
     max_batch_size: Optional[int] = None
     draft_num_tokens: Optional[int] = None
@@ -708,6 +710,13 @@ class ExllamaV3Container:
         # Make sure chunk size is >= 256, keep near or below max seq len
         user_chunk_size = unwrap(kwargs.get("chunk_size"), 2048)
         self.chunk_size = self.adjust_chunk_size(user_chunk_size)
+        raw_shared = kwargs.get("shared_chunk_size")
+        self.shared_chunk_size = (
+            min(self.adjust_chunk_size(raw_shared), self.chunk_size)
+            if raw_shared is not None
+            else None
+        )
+        self.prefill_cooldown = kwargs.get("prefill_cooldown")
 
         # Output chunking
         output_chunking = unwrap(kwargs.get("output_chunking"), True)
@@ -1426,6 +1435,8 @@ class ExllamaV3Container:
                 tokenizer=self.tokenizer,
                 max_batch_size=self.max_batch_size,
                 max_chunk_size=self.chunk_size,
+                shared_chunk_size=self.shared_chunk_size,
+                prefill_cooldown=self.prefill_cooldown,
                 recurrent_cache_size=config.memory.sysmem_recurrent_cache * 1024**2,
                 cpu_cache_size=config.memory.sysmem_kv_cache * 1024**2,
                 num_draft_tokens=self.draft_num_tokens,

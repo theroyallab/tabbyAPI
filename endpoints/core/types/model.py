@@ -185,6 +185,17 @@ class ModelLoadRequest(_WarnOnUnknownFields):
         examples=[1.0],
     )
     chunk_size: Optional[int] = None
+    shared_chunk_size: Optional[int] = Field(
+        description="Prefill chunk size while other jobs are generating, multiple of 256",
+        default=None,
+        multiple_of=256,
+        gt=0,
+    )
+    prefill_cooldown: Optional[int] = Field(
+        description="Decode iterations between prefill passes while other jobs are generating",
+        default=None,
+        ge=0,
+    )
     output_chunking: Optional[bool] = True
     recurrent_checkpoint_interval: Optional[int] = Field(
         description="Recurrent checkpoint interval during generation, multiple of 256",
