@@ -148,10 +148,14 @@ def setup_logger():
 
     logger.remove()
 
+    # diagnose=False keeps variable values out of tracebacks. Otherwise an
+    # exception logs the request's prompt and images regardless of the
+    # logging.log_prompt and logging.log_requests options.
     logger.add(
         _console_sink,
         level=LOG_LEVEL,
         format="{message}",
+        diagnose=False,
     )
     # Add file logging
     logger.add(
@@ -161,6 +165,7 @@ def setup_logger():
         rotation="20 MB",  # Rotate file when it reaches 20MB
         retention="1 week",  # Keep logs for 1 week
         compression="zip",  # Compress rotated log
+        diagnose=False,
     )
 
 
