@@ -710,12 +710,7 @@ class ExllamaV3Container:
         # Make sure chunk size is >= 256, keep near or below max seq len
         user_chunk_size = unwrap(kwargs.get("chunk_size"), 2048)
         self.chunk_size = self.adjust_chunk_size(user_chunk_size)
-        raw_shared = kwargs.get("shared_chunk_size")
-        self.shared_chunk_size = (
-            min(self.adjust_chunk_size(raw_shared), self.chunk_size)
-            if raw_shared is not None
-            else None
-        )
+        self.shared_chunk_size = self.adjust_shared_chunk_size(kwargs.get("shared_chunk_size"))
         self.prefill_cooldown = kwargs.get("prefill_cooldown")
 
         # Output chunking
@@ -1064,6 +1059,26 @@ class ExllamaV3Container:
             chunk_size = rounded_chunk_size
 
         return chunk_size
+
+    def adjust_shared_chunk_size(self, user_shared_chunk_size: Optional[int]) -> Optional[int]:
+        """
+        Prefill chunk size while other jobs generate, rounded like chunk_size and
+        capped at it, since the engine rejects a larger one. None keeps the
+        engine default.
+        """
+
+        if user_shared_chunk_size is None:
+            return None
+
+        shared_chunk_size = self.adjust_chunk_size(user_shared_chunk_size)
+        if shared_chunk_size > self.chunk_size:
+            xlogger.warning(
+                f"shared_chunk_size ({shared_chunk_size}) is larger than "
+                f"chunk_size ({self.chunk_size}); using {self.chunk_size}."
+            )
+            shared_chunk_size = self.chunk_size
+
+        return shared_chunk_size
 
     def job_max_rq_tokens(self, max_tokens: int) -> Optional[int]:
         """
