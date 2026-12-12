@@ -649,7 +649,7 @@ class ExllamaV3Container:
         cache_size_default = max_seq_len
 
         if cache_size_user:
-            cache_size = cache_size_user
+            cache_size = self.adjust_cache_size(cache_size_user)
         else:
             xlogger.warning(
                 f"cache_size is undefined. Defaulting to {cache_size_default} tokens. "
