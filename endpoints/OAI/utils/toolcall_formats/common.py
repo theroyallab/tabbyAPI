@@ -67,6 +67,9 @@ def param_types_from_tools(tools) -> ParamTypes:
         declared = {}
         for key, schema in (properties or {}).items():
             schema_type = schema.get("type") if isinstance(schema, dict) else None
+            # JSON Schema allows the same single type as "string" or ["string"].
+            if isinstance(schema_type, list) and len(schema_type) == 1:
+                schema_type = schema_type[0]
             declared[key] = schema_type if isinstance(schema_type, str) else None
         types[name] = declared
     return types
