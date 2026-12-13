@@ -206,6 +206,26 @@ class TypedStreamingTests(unittest.TestCase):
             if d["index"] == index and "arguments" in d.get("function", {})
         ]
 
+    def test_single_type_arrays_apply_to_parsed_and_streamed_parameters(self):
+        function = {
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": ["string"]},
+                    "exact": {"type": ["boolean"]},
+                    "limit": {"type": ["string", "integer"]},
+                },
+            },
+        }
+        types = param_types_from_tools([ToolSpec(type="function", function=function)])
+        text = qwen_call("lookup", [("code", "123"), ("exact", "True"), ("limit", "5")])
+        expected = {"code": "123", "exact": True, "limit": 5}
+        (call,) = qwen3_coder.parse_toolcalls(text, param_types=types)
+        _, _, assembled = stream(text, types, n=1)
+        self.assertEqual(json.loads(call.function.arguments), expected)
+        self.assertEqual(json.loads(assembled[0]["args"]), expected)
+
     def test_declared_string_streams_from_the_first_character(self):
         content = "2024 report\n- first\n- second\n" + "x" * 200
         text = qwen_call("write_file", [("path", "123"), ("content", content)])
