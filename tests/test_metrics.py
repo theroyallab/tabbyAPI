@@ -94,6 +94,17 @@ def test_finish_records_the_prompt_side_and_drafting():
     assert metrics["tabbyapi:spec_decode_num_drafts_total"] == 6 + 4996
 
 
+def test_fractional_cache_hits_match_usage_and_prompt_throughput():
+    manager = MetricsManagerClass()
+    manager.record_finish(finish_chunk(cached_tokens=899.6))
+
+    metrics = values(manager.render_prometheus(snapshot()))
+
+    # The usage response rounds this to 900 cached tokens, leaving 100 in 0.5 s.
+    assert metrics["tabbyapi:prompt_tokens_cached_total"] == 900
+    assert metrics["tabbyapi:prompt_tokens_seconds"] == 200
+
+
 def test_request_without_a_drafter_leaves_the_draft_counters_alone():
     manager = MetricsManagerClass()
     manager.record_finish(finish_chunk(draft_accept=None, draft_reject=None))
