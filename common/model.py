@@ -34,6 +34,22 @@ if dependencies.exllamav3:
 container: Optional["ExllamaV3Container"] = None
 embeddings_container = None
 
+
+def get_served_model_name(model_dir: Optional[pathlib.Path] = None) -> Optional[str]:
+    """
+    Name clients see for the main model: model.served_model_name if set,
+    otherwise the model directory's basename.
+    """
+
+    if config.model.served_model_name:
+        return config.model.served_model_name
+
+    if model_dir is None and container:
+        model_dir = container.model_dir
+
+    return model_dir.name if model_dir else None
+
+
 # Serializes model loads and swaps. The container's load_lock is per-instance
 # and can't order operations that span two containers.
 load_lock = asyncio.Lock()

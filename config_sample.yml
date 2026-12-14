@@ -128,6 +128,12 @@ model:
   # REQUIRED: This must be filled out to load a model on startup.
   model_name:
 
+  # Name to report for the loaded model instead of its folder name (default: None).
+  # Used in the model field of completion responses, in /v1/model and in the
+  # non-admin /v1/models entry. Requests naming it count as the loaded model.
+  # Similar to --served-model-name in vLLM/SGLang or --alias in llama.cpp.
+  served_model_name:
+
   # Names of args to use as a fallback for API load requests (default: []).
   # For example, if you always want cache_mode to be Q4 instead of on the inital model load, add "cache_mode" to this array.
   # Example: ['max_seq_len', 'cache_mode'].

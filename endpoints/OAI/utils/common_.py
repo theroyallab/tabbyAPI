@@ -147,6 +147,9 @@ def _is_loaded_model(model_name: str) -> bool:
     if loaded_model_dir.name == model_name:
         return True
 
+    if config.model.served_model_name and model_name == config.model.served_model_name:
+        return True
+
     requested_path = pathlib.Path(config.model.model_dir) / model_name
     try:
         return requested_path.resolve() == loaded_model_dir.resolve()

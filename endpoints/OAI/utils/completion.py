@@ -357,7 +357,7 @@ async def stream_generate_completion(
             chunk, _, finish_reason, is_empty = _compose_serialize_stream_chunk(
                 request.state.id,
                 generation,
-                model_path.name,
+                model.get_served_model_name(model_path),
                 suppress_finish,
                 None if suppress_finish else timings,
             )
@@ -375,7 +375,7 @@ async def stream_generate_completion(
                             aggregate_usage_stats(usage_stats_list),
                             generation["index"],
                             finish_reason,
-                            model_path.name,
+                            model.get_served_model_name(model_path),
                             timings,
                         )
                         yield usage_chunk
@@ -505,7 +505,9 @@ async def generate_completion(
             if isinstance(r, Exception):
                 raise r
             generations.append(r)
-        response = _compose_response(request.state.id, generations, model_path.name, return_usage)
+        response = _compose_response(
+            request.state.id, generations, model.get_served_model_name(model_path), return_usage
+        )
 
         xlogger.debug(f"{request_tag(request)} completion finished", {"response": response})
         return response
