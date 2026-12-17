@@ -1,6 +1,7 @@
 """Manages the lifecycle of the global model container and embeddings container."""
 
 import aiofiles
+import os
 import asyncio
 import copy
 import pathlib
@@ -277,7 +278,30 @@ async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, *
                 "not found in the sampler_overrides folder."
             )
 
-        new_container = await ExllamaV3Container.create(model_path.resolve(), hf_model, **kwargs)
+        if os.environ.get("TABBY_MP_ENGINE", "0") == "1":
+            mp_fallback_reasons = []
+            if kwargs.get("vision"):
+                mp_fallback_reasons.append("vision")
+            if kwargs.get("loras") or getattr(getattr(config, "lora", None), "loras", None):
+                mp_fallback_reasons.append("loras")
+            if mp_fallback_reasons:
+                xlogger.info(
+                    f"[MP-Engine] Falling back to single-process ExllamaV3Container "
+                    f"(TABBY_MP_ENGINE=1 does not support {', '.join(mp_fallback_reasons)})."
+                )
+                new_container = await ExllamaV3Container.create(
+                    model_path.resolve(), hf_model, **kwargs
+                )
+            else:
+                from backends.exllamav3.mp_engine import MPExllamaV3Container
+
+                new_container = await MPExllamaV3Container.create(
+                    model_path.resolve(), hf_model, **kwargs
+                )
+        else:
+            new_container = await ExllamaV3Container.create(
+                model_path.resolve(), hf_model, **kwargs
+            )
 
         # Add possible types of models that can be loaded
         model_type = [ModelType.MODEL]
