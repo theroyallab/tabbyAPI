@@ -373,26 +373,38 @@ class GlimmerStreamParser(ChannelStreamParser):
 
         <|start|>assistant to=self<|message|>...reasoning...<|eom|>
         <|start|>assistant to=user<|message|>...content...<|eot|>
+        <|start|>assistant to=commentary<|message|>...update before a call...<|eom|>
         <|start|>assistant to=tool.name<|message|><atem:function_calls>...<|eot|>
 
-    Routing: `to=self` -> reasoning, `to=user` or no recipient -> content,
-    any other recipient -> tool. Tool messages are parsed with the
-    "muse_glimmer" tool format.
+    Routing: `to=self` -> reasoning; `to=user`, `to=commentary` (Glimmer
+    1.5's visible updates before or between tool calls) or no recipient ->
+    content; any other recipient -> tool. Tool messages are parsed with the
+    "muse_glimmer" tool format. A grammar comes into force only on a message
+    to the user, not on commentary.
     """
 
     _TOKENS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
     _TOOL_END = "<|eom|>"
 
-    def _resolve_channel(self, header: str, opener: str) -> str:
+    @staticmethod
+    def _recipient(header: str) -> Optional[str]:
         recipient = re.search(r"\bto=([^\s<]+)", header)
-        recipient = recipient.group(1) if recipient else None
+        return recipient.group(1) if recipient else None
+
+    def _resolve_channel(self, header: str, opener: str) -> str:
+        recipient = self._recipient(header)
 
         if recipient == "self":
             return REASONING
-        if recipient and recipient != "user":
+        if recipient and recipient not in ("user", "commentary"):
             return TOOL
-        # to=user and messages without a recipient
+        # to=user, to=commentary and messages without a recipient
         return CONTENT
+
+    def opens_content(self, header: str) -> bool:
+        # Commentary is shown as content, but a response format applies to
+        # the answer, so a grammar waits for the message to the user
+        return self._recipient(header) in (None, "user")
 
 
 class InklingStreamParser(ChannelStreamParser):

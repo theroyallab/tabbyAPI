@@ -366,6 +366,25 @@ class GlimmerStreamParserTests(unittest.TestCase):
             "</atem:invoke>\n</atem:function_calls><|eom|>",
         )
 
+    def test_commentary_is_content(self):
+        # Glimmer 1.5 writes visible updates to "commentary" before a call
+        p = GlimmerStreamParser()
+        out = collect(
+            p,
+            [
+                " to=self<|message|>Plan.<|eom|>",
+                "<|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>",
+                "<|start|>assistant to=get_weather<|message|>",
+                '<atem:function_calls>\n<atem:invoke name="get_weather">\n',
+                '<atem:parameter name="city">Oslo</atem:parameter>\n',
+                "</atem:invoke>\n</atem:function_calls>",
+            ],
+        )
+        self.assertEqual(out["reasoning"], "Plan.")
+        self.assertEqual(out["content"], "Checking the weather.")
+        self.assertTrue(out["tool"].startswith("assistant to=get_weather<|message|>"))
+        self.assertNotIn("Checking the weather.", out["tool"])
+
     def test_parallel_tool_calls(self):
         p = GlimmerStreamParser()
         out = collect(
