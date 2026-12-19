@@ -520,7 +520,13 @@ async def load_lora(data: LoraLoadRequest) -> LoraLoadResponse:
 
         raise HTTPException(400, error_message)
 
-    load_result = await model.load_loras(lora_dir, **data.model_dump(), skip_wait=data.skip_queue)
+    try:
+        load_result = await model.load_loras(
+            lora_dir, **data.model_dump(), skip_wait=data.skip_queue
+        )
+    except NotImplementedError as exc:
+        error_message = handle_request_error(str(exc), exc_info=False).error.message
+        raise HTTPException(400, error_message) from exc
 
     return LoraLoadResponse(
         success=unwrap(load_result.get("success"), []),

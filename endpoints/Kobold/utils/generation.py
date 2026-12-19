@@ -109,7 +109,7 @@ async def stream_generation(data: GenerateRequest, request: Request):
             yield ServerSentEvent(event="message", data=response.model_dump_json(), sep="\n")
     except ContextLengthExceededError as exc:
         yield get_context_length_generator_error(str(exc))
-    except GrammarParseError as exc:
+    except (GrammarParseError, NotImplementedError) as exc:
         yield get_generator_error(str(exc), exc_info=False)
     except LoopDetectedError as exc:
         yield get_loop_detected_generator_error(str(exc))
@@ -136,7 +136,7 @@ async def get_generation(data: GenerateRequest, request: Request):
     except ContextLengthExceededError as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message
         raise ContextLengthHTTPException(error_message) from exc
-    except GrammarParseError as exc:
+    except (GrammarParseError, NotImplementedError) as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message
         raise HTTPException(400, error_message) from exc
     except LoopDetectedError as exc:
