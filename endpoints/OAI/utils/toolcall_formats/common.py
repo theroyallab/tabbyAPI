@@ -45,7 +45,7 @@ def param_types_from_tools(tools) -> ParamTypes:
     """
     Declared parameter types per function from the request's tool definitions
     (ToolSpec objects or the equivalent dicts). A parameter without a single
-    `type` in its schema (anyOf, missing) maps to None, which keeps the
+    `type` in its schema (several types, missing) maps to None, which keeps the
     type-guessing coercion for it.
     """
 
@@ -66,13 +66,31 @@ def param_types_from_tools(tools) -> ParamTypes:
         properties = parameters.get("properties") if isinstance(parameters, dict) else None
         declared = {}
         for key, schema in (properties or {}).items():
-            schema_type = schema.get("type") if isinstance(schema, dict) else None
-            # JSON Schema allows the same single type as "string" or ["string"].
-            if isinstance(schema_type, list) and len(schema_type) == 1:
-                schema_type = schema_type[0]
-            declared[key] = schema_type if isinstance(schema_type, str) else None
+            declared[key] = _declared_type(schema)
         types[name] = declared
     return types
+
+
+def _declared_type(schema) -> Optional[str]:
+    """
+    The single type a parameter schema declares, or None. JSON Schema allows the
+    same single type as "string" or ["string"], and a nullable parameter (an
+    Optional field in Pydantic) adds "null" to it as ["string", "null"] or
+    anyOf/oneOf branches; "null" is dropped, so the value is typed by the one
+    type that is left.
+    """
+
+    if not isinstance(schema, dict):
+        return None
+    schema_type = schema.get("type")
+    if schema_type is None:
+        branches = schema.get("anyOf") or schema.get("oneOf")
+        if isinstance(branches, list):
+            schema_type = [b.get("type") if isinstance(b, dict) else None for b in branches]
+    if isinstance(schema_type, list):
+        non_null = [t for t in schema_type if t != "null"]
+        schema_type = non_null[0] if len(non_null) == 1 else None
+    return schema_type if isinstance(schema_type, str) else None
 
 
 def coerce_param_value(raw: str, declared: Optional[str] = None) -> any:
