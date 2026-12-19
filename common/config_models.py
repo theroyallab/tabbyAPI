@@ -245,6 +245,15 @@ class ModelConfig(BaseConfigModel):
             "REQUIRED: This must be filled out to load a model on startup."
         ),
     )
+    served_model_name: Optional[str] = Field(
+        None,
+        description=(
+            "Name to report for the loaded model instead of its folder name (default: None).\n"
+            "Used in the model field of completion responses, in /v1/model and in the\n"
+            "non-admin /v1/models entry. Requests naming it count as the loaded model.\n"
+            "Similar to --served-model-name in vLLM/SGLang or --alias in llama.cpp."
+        ),
+    )
     use_as_default: List[str] = Field(
         default_factory=list,
         description=(

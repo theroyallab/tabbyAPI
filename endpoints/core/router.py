@@ -101,7 +101,7 @@ async def metrics():
             "to enable it.",
         )
 
-    model_name = model.container.model_dir.name if model.container else None
+    model_name = model.get_served_model_name() if model.container else None
 
     return Response(
         content=MetricsManager.render_prometheus(status_display.snapshot(), model_name),
