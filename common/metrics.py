@@ -124,7 +124,7 @@ class MetricsManagerClass:
         """Record a finished request from the backend's finish chunk."""
 
         prompt_tokens = finish.get("prompt_tokens") or 0
-        cached_tokens = int(finish.get("cached_tokens") or 0)
+        cached_tokens = round(finish.get("cached_tokens") or 0)
         gen_tokens = finish.get("gen_tokens") or 0
         queue_time = finish.get("queue_time") or 0.0
         prompt_time = finish.get("prompt_time") or 0.0
