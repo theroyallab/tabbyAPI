@@ -297,11 +297,12 @@ class ModelConfig(BaseConfigModel):
         ge=0,
         description=(
             "Number of sparse attention cache layers to keep in pinned system RAM\n"
-            "instead of VRAM (default: 0). Only QSA and DSA layers qualify\n"
-            "(Qwen3.8-Flash-Next, DeepSeek-V4); other models ignore this. The first\n"
-            "N qualifying layers are offloaded; a large value such as 999 offloads all.\n"
+            "instead of VRAM (default: 0). Only sparse attention layers (QSA, DSA and\n"
+            "their variants) qualify, in models such as Qwen3.8-Flash-Next, Qwen4 and\n"
+            "DeepSeek-V4; other models ignore this. The first N qualifying layers are\n"
+            "offloaded; a large value such as 999 offloads all.\n"
             "0 leaves it to the EXL3_SPARSE_KV_SYSMEM_LAYERS environment variable.\n"
-            "The draft model's cache stays in VRAM. Needs ExLlamaV3 1.7.3 or later."
+            "The draft model's cache stays in VRAM."
         ),
     )
     tensor_parallel: Optional[bool] = Field(

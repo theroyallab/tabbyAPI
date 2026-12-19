@@ -168,7 +168,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     recurrent_state_fp32: Optional[bool] = None
     sparse_kv_sysmem_layers: Optional[int] = Field(
         description=(
-            "Sparse attention (QSA/DSA) cache layers to keep in system RAM; 999 for all, "
+            "Sparse attention (QSA, DSA etc.) cache layers to keep in system RAM; 999 for all, "
             "0 to leave it to EXL3_SPARSE_KV_SYSMEM_LAYERS"
         ),
         default=None,
