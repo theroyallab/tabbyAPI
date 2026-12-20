@@ -226,6 +226,64 @@ class TypedStreamingTests(unittest.TestCase):
         self.assertEqual(json.loads(call.function.arguments), expected)
         self.assertEqual(json.loads(assembled[0]["args"]), expected)
 
+    def test_nullable_types_apply_to_parsed_and_streamed_parameters(self):
+        """An Optional field adds "null" to its type (Pydantic's anyOf, strict-mode type
+        lists); the value is still typed by the one type that is left."""
+
+        function = {
+            "name": "save",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+                    "code": {"type": ["string", "null"]},
+                    "exact": {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
+                    "limit": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+                    "ref": {"anyOf": [{"$ref": "#/$defs/Ref"}, {"type": "null"}]},
+                    "nothing": {"type": ["null"]},
+                },
+            },
+        }
+        types = param_types_from_tools([ToolSpec(type="function", function=function)])
+        self.assertEqual(
+            types["save"],
+            {
+                "content": "string",
+                "code": "string",
+                "exact": "boolean",
+                "limit": None,
+                "ref": None,
+                "nothing": None,
+            },
+        )
+
+        package_json = '{"name": "demo", "private": true}'
+        params = [
+            ("content", package_json),
+            ("code", "12345"),
+            ("exact", "True"),
+            ("limit", "5"),
+        ]
+        text = qwen_call("save", params)
+        expected = {"content": package_json, "code": "12345", "exact": True, "limit": 5}
+        (call,) = qwen3_coder.parse_toolcalls(text, param_types=types)
+        _, _, assembled = stream(text, types, n=1)
+        self.assertEqual(json.loads(call.function.arguments), expected)
+        self.assertEqual(json.loads(assembled[0]["args"]), expected)
+
+        # Leading indentation of a nullable string is kept, as for a plain string
+        for content in WHITESPACE_VALUES:
+            with self.subTest(content=content):
+                text = qwen_call("save", [("content", content)])
+                (call,) = qwen3_coder.parse_toolcalls(text, param_types=types)
+                self.assertEqual(json.loads(call.function.arguments), {"content": content})
+                glm = (
+                    f"{LT}tool_call{GT}save{LT}arg_key{GT}content{LT}/arg_key{GT}"
+                    f"{LT}arg_value{GT}{content}{LT}/arg_value{GT}{LT}/tool_call{GT}"
+                )
+                (call,) = glm4_5.parse_toolcalls(glm, param_types=types)
+                self.assertEqual(json.loads(call.function.arguments), {"content": content})
+
     def test_declared_string_streams_from_the_first_character(self):
         content = "2024 report\n- first\n- second\n" + "x" * 200
         text = qwen_call("write_file", [("path", "123"), ("content", content)])
