@@ -4,11 +4,6 @@ Internal logging utility.
 
 import logging
 import os
-import requests
-import json
-from datetime import datetime, timezone
-import re
-from collections.abc import Mapping, Sequence, Set
 
 from loguru import logger
 from rich.console import Console
@@ -94,8 +89,11 @@ def render_log_record(
     width = max(console.width - indent, 20)
 
     # Printing a plain string would run the console's highlighter (numbers,
-    # paths, URLs); do the same for the Text we build here
-    body = console.highlighter(Text(message.rstrip("\n")))
+    # paths, URLs); do the same for the Text we build here when ANSI styling
+    # is active. Non-terminal consoles strip all styles anyway.
+    body = Text(message.rstrip("\n"))
+    if console.is_terminal:
+        body = console.highlighter(body)
     lines = body.wrap(console, width)
 
     for index, line in enumerate(lines):
@@ -110,9 +108,23 @@ def render_log_record(
 def _console_sink(message):
     """Loguru sink that prints records through the rich console."""
 
-    RICH_CONSOLE.print(
-        render_log_record(message.record, str(message), RICH_CONSOLE, console_timestamps)
-    )
+    record = message.record
+    text = str(message)
+    if not RICH_CONSOLE.is_terminal:
+        # Skip Rich layout/ANSI styling when stdout isn't a terminal (e.g.,
+        # Docker, systemd, or redirected logs), keeping the same prefix format.
+        t = record["time"]
+        level = record["level"].name
+        prefix = f"{t:%H:%M:%S}.{t.microsecond // 1000:03d} " if console_timestamps else ""
+        prefix += f"{level}:" + " " * (_LEVEL_WIDTH - len(level))
+        body = text.rstrip("\n")
+        if "\n" in body:
+            body = body.replace("\n", "\n" + " " * len(prefix))
+        RICH_CONSOLE.file.write(f"{prefix}{body}\n")
+        RICH_CONSOLE.file.flush()
+        return
+
+    RICH_CONSOLE.print(render_log_record(record, text, RICH_CONSOLE, console_timestamps))
 
 
 # Uvicorn log handler
