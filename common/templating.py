@@ -16,6 +16,9 @@ from packaging import version
 
 from common.utils import unwrap
 
+_JINJA2_VERSION = package_version("jinja2")
+_JINJA2_SUPPORTED = version.parse(_JINJA2_VERSION) >= version.parse("3.1.0")
+
 
 class TemplateLoadError(Exception):
     """Raised on prompt template load"""
@@ -83,7 +86,7 @@ def _create_environment() -> ImmutableSandboxedEnvironment:
     environment = ImmutableSandboxedEnvironment(
         trim_blocks=True,
         lstrip_blocks=True,
-        enable_async=True,
+        enable_async=False,
         extensions=[loopcontrols, _GenerationTagExtension],
     )
     environment.globals["strftime_now"] = _strftime_now
@@ -106,17 +109,15 @@ class PromptTemplate:
 
     async def render(self, template_vars: dict):
         """Get a prompt from a template and a list of messages."""
-        if version.parse(package_version("jinja2")) < version.parse("3.1.0"):
+        if not _JINJA2_SUPPORTED:
             raise ImportError(
                 "Parsing these chat completion messages requires jinja2 3.1.0 "
-                f"or greater. Current version: {package_version('jinja2')}\n"
+                f"or greater. Current version: {_JINJA2_VERSION}\n"
                 "Please update jinja by running the following command: "
                 "pip install --upgrade jinja2"
             )
 
-        rendered_template = await self.template.render_async(**template_vars)
-
-        return rendered_template
+        return self.template.render(**template_vars)
 
     def compile(self, template_str: str):
         """Compiles and stores a jinja2 template"""
