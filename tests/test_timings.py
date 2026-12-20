@@ -284,6 +284,22 @@ class StreamAttachTests(unittest.TestCase):
         self.assertNotIn("timings", data)
         self.assertNotIn("timings", serialized)
 
+    def test_text_stream_chunk_uses_model_and_cmpl_id(self):
+        _, data, _, _ = compose_text_chunk("abc", generation(), "my-model", False)
+
+        self.assertEqual(data["model"], "my-model")
+        self.assertNotIn("model_name", data)
+        self.assertTrue(data["id"].startswith("cmpl-"))
+
+    def test_text_usage_chunk_uses_model_and_cmpl_id(self):
+        usage = get_usage_stats(generation())
+
+        _, data = compose_text_usage_chunk("abc", usage, 0, "stop", "my-model")
+
+        self.assertEqual(data["model"], "my-model")
+        self.assertNotIn("model_name", data)
+        self.assertTrue(data["id"].startswith("cmpl-"))
+
     def test_stream_chunk_draft_keys_follow_the_timings_object(self):
         chunk = generation()
         del chunk["draft_accept"]

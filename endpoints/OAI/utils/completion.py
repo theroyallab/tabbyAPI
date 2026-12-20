@@ -137,14 +137,14 @@ def _compose_serialize_stream_chunk(
     # Only one choice in a streaming chunk
     choices = [choice]
     data = {
-        "id": f"chatcmpl-{request_id}",
+        "id": f"cmpl-{request_id}",
         "object": "text_completion",
         "choices": choices,
         "created": int(time()),
     }
 
     if model_name:
-        data["model_name"] = model_name
+        data["model"] = model_name
 
     # Prefill progress (llama.cpp's return_progress extension), top-level
     # beside the choices, on an otherwise empty chunk
@@ -183,7 +183,7 @@ def _compose_serialize_stream_usage_chunk(
     }
     choices = [choice]
     data = {
-        "id": f"chatcmpl-{request_id}",
+        "id": f"cmpl-{request_id}",
         "object": "text_completion",
         "choices": choices,
         "created": int(time()),
@@ -191,7 +191,7 @@ def _compose_serialize_stream_usage_chunk(
     }
 
     if model_name:
-        data["model_name"] = model_name
+        data["model"] = model_name
 
     if timings is not None:
         data["timings"] = timings.model_dump(mode="json")
