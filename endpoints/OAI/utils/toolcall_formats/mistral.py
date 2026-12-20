@@ -1,6 +1,6 @@
 import re
 import json
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -51,29 +51,16 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
 
         try:
             arguments = json.loads(raw_args)
-        except json.JSONDecodeError as e:
-            xlogger.warning(
-                "mistral: Failed to parse tool call arguments",
-                {
-                    "exception": str(e),
-                    "function": func_name,
-                    "raw_args": raw_args,
-                },
-            )
+        except json.JSONDecodeError:
+            logger.warning("mistral: Failed to parse tool call arguments")
             continue
 
         if not isinstance(arguments, dict):
-            xlogger.warning(
-                "mistral: Arguments is not a dict",
-                {"function": func_name, "arguments": arguments},
-            )
+            logger.warning("mistral: Arguments is not a dict")
             continue
 
         args_json = json.dumps(arguments, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
 
-    xlogger.debug(
-        f"mistral: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
+    logger.debug(f"mistral: Parsed {len(results)} tool calls")
     return results

@@ -61,7 +61,7 @@ def test_expands_user_home(monkeypatch):
 def test_needs_sysmem_tier(monkeypatch, caplog):
     monkeypatch.setattr(exl3_model, "engine_supports_disk_cache", lambda: True)
     warnings = []
-    monkeypatch.setattr(exl3_model.xlogger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    monkeypatch.setattr(exl3_model.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
     cfg = memory(sysmem_kv_cache=0, disk_cache_dir="/tmp/kvcache")
     assert exl3_model.disk_cache_kwargs(cfg) == {}
     assert len(warnings) == 1 and "sysmem_kv_cache" in warnings[0]
@@ -70,7 +70,7 @@ def test_needs_sysmem_tier(monkeypatch, caplog):
 def test_needs_engine_support(monkeypatch):
     monkeypatch.setattr(exl3_model, "engine_supports_disk_cache", lambda: False)
     warnings = []
-    monkeypatch.setattr(exl3_model.xlogger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    monkeypatch.setattr(exl3_model.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
     cfg = memory(sysmem_kv_cache=1024, disk_cache_dir="/tmp/kvcache")
     assert exl3_model.disk_cache_kwargs(cfg) == {}
     assert len(warnings) == 1 and "1.6.2" in warnings[0]

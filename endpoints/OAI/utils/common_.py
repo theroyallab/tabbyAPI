@@ -8,7 +8,7 @@ from endpoints.OAI.types.common import (
 )
 from common.tabby_config import config
 from common.auth import get_key_permission
-from common.logger import xlogger
+from loguru import logger
 from common.networking import handle_request_error
 from fastapi import HTTPException, Request
 
@@ -165,7 +165,7 @@ async def load_inline_model(model_name: str, request: Request):
     # Also warn if an admin key is used
     if not config.model.inline_model_loading:
         if get_key_permission(request) == "admin":
-            xlogger.warning(
+            logger.warning(
                 f"Unable to switch model to {model_name} because "
                 '"inline_model_loading" is not True in config.yml.'
             )
@@ -192,7 +192,7 @@ async def load_inline_model(model_name: str, request: Request):
 
     # Skip if the model is a dummy
     if is_dummy_model:
-        xlogger.warning(f"Dummy model {str(model_name)} provided. Skipping inline load.")
+        logger.warning(f"Dummy model {str(model_name)} provided. Skipping inline load.")
         return
 
     model_path = pathlib.Path(config.model.model_dir)

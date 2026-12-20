@@ -4,7 +4,7 @@ Functions for logging generation events.
 
 from typing import Optional
 
-from common.logger import xlogger
+from loguru import logger
 from common.sampling import BaseSamplerRequest
 from common.tabby_config import config
 
@@ -23,7 +23,7 @@ def broadcast_status():
         enabled.append("generation params")
 
     if enabled:
-        xlogger.info("Generation logging is enabled for: " + ", ".join(enabled))
+        logger.info("Generation logging is enabled for: " + ", ".join(enabled))
 
 
 def format_settings(settings: list, params: BaseSamplerRequest) -> str:
@@ -49,43 +49,31 @@ def format_settings(settings: list, params: BaseSamplerRequest) -> str:
     return ", ".join(parts)
 
 
-def log_request_start(label: str, context_len: int, settings_text: str, extra: dict):
+def log_request_start(label: str, context_len: int, settings_text: str):
     """One-line summary of a generation request as the backend starts it."""
 
-    xlogger.info(f"{label}: {context_len:,} prompt tokens · {settings_text}", extra)
+    logger.info(f"{label}: {context_len:,} prompt tokens · {settings_text}")
 
 
 def log_generation_params(label: str, **kwargs):
     """Logs the full generation parameter dump to console (opt-in)."""
     if config.logging.log_generation_params:
-        xlogger.info(f"{label} generation options:", kwargs, details=f"{kwargs}\n")
+        logger.info(f"{label} generation options: {kwargs}\n")
 
 
 def log_prompt(prompt: str, label: str, negative_prompt: Optional[str] = None):
     """Logs the prompt to console."""
     if config.logging.log_prompt:
-        xlogger.info(
-            f"{label} prompt:",
-            {"prompt": prompt},
-            details=f"\n{prompt if prompt else 'Empty'}\n",
-        )
+        logger.info(f"{label} prompt: \n{prompt if prompt else 'Empty'}\n")
 
         if negative_prompt:
-            xlogger.info(
-                f"{label} negative prompt:",
-                {"negative_prompt": negative_prompt},
-                details=f"\n{negative_prompt}\n",
-            )
+            logger.info(f"{label} negative prompt: \n{negative_prompt}\n")
 
 
 def log_response(label: str, response: str):
     """Logs the response to console."""
     if config.logging.log_prompt:
-        xlogger.info(
-            f"{label} response:",
-            {"response": response},
-            details=f"\n{response if response else 'Empty'}\n",
-        )
+        logger.info(f"{label} response: \n{response if response else 'Empty'}\n")
 
 
 def _format_seconds(seconds: float) -> str:
@@ -183,21 +171,4 @@ def log_metrics(
     if context_len and context_len > max_seq_len:
         message += " (context truncated)"
 
-    xlogger.info(
-        message,
-        {
-            "new_tokens": new_tokens,
-            "cached_tokens": cached_tokens,
-            "prompt_tokens": prompt_tokens,
-            "prompt_time": prompt_time,
-            "prompt_tokens_per_second": metrics.get("prompt_tokens_per_sec"),
-            "gen_tokens": gen_tokens,
-            "gen_time": gen_time,
-            "gen_tokens_per_second": gen_ts,
-            "queue_time": queue_time,
-            "total_time": total_time,
-            "eos_reason": metrics.get("eos_reason"),
-            "context_len": context_len,
-            "max_seq_len": max_seq_len,
-        },
-    )
+    logger.info(message)

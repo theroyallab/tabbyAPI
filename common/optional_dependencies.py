@@ -7,7 +7,7 @@ import re
 import subprocess
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Optional
-from common.logger import xlogger
+from loguru import logger
 from packaging import version
 from pydantic import BaseModel, computed_field
 
@@ -82,7 +82,7 @@ def check_package_version(package_name: str, required_version_str: str):
     if current_version < required_version:
         raise RuntimeError(unsupported_message)
     else:
-        xlogger.info(f"{package_name} version: {current_version}")
+        logger.info(f"{package_name} version: {current_version}")
 
 
 dependencies = get_installed_deps()

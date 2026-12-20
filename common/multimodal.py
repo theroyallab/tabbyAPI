@@ -3,7 +3,7 @@ from typing import List, TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from backends.exllamav3.vision import get_image_embedding_exl3, image_embedding_cache, image_key
-from common.logger import xlogger
+from loguru import logger
 
 if TYPE_CHECKING:
     from backends.exllamav3.model import ExllamaV3Container
@@ -31,7 +31,7 @@ class MultimodalEmbeddingWrapper(BaseModel):
             self.uncached += 1
             if self.uncached == 1:
                 capacity_mb = image_embedding_cache.capacity_bytes // (1024 * 1024)
-                xlogger.warning(
+                logger.warning(
                     f"Image {len(self.content)} of this request does not fit in the "
                     f"multimodal embedding cache ({capacity_mb} MB) alongside the "
                     "request's other images, so it will be re-encoded on every turn. "

@@ -18,7 +18,7 @@ from common.errors import (
     LoopDetectedError,
     LoopDetectedHTTPException,
 )
-from common.logger import xlogger
+from loguru import logger
 from typing import List, Optional
 
 from common import model
@@ -299,17 +299,10 @@ async def stream_generate_completion(
     gen_queue = asyncio.Queue()
     gen_tasks: List[asyncio.Task] = []
     return_usage = data.stream_options and data.stream_options.include_usage
+    model_name = model_path.name
 
     try:
-        xlogger.debug(
-            f"{request_tag(request)} completion (stream) payload, ID {request.state.id}",
-            {
-                "request_id": request.state.id,
-                "prompts": prompts,
-                "data": data.model_dump(mode="json"),
-                "model_path": str(model_path),
-            },
-        )
+        logger.debug(f"{request_tag(request)} completion (stream) payload, ID {request.state.id}")
 
         # For aggregating usage
         usage_stats_list = []
@@ -321,7 +314,7 @@ async def stream_generate_completion(
             for n_idx in range(0, data.n):
                 idx = p_idx * data.n + n_idx
 
-                task_gen_params = data.model_copy(deep=True)
+                task_gen_params = data if total_n == 1 else data.model_copy(deep=True)
                 request_id = _parse_gen_request_id(total_n, request.state.id, idx)
 
                 gen_task = asyncio.create_task(
@@ -357,7 +350,7 @@ async def stream_generate_completion(
             chunk, _, finish_reason, is_empty = _compose_serialize_stream_chunk(
                 request.state.id,
                 generation,
-                model_path.name,
+                model_name,
                 suppress_finish,
                 None if suppress_finish else timings,
             )
@@ -375,18 +368,15 @@ async def stream_generate_completion(
                             aggregate_usage_stats(usage_stats_list),
                             generation["index"],
                             finish_reason,
-                            model_path.name,
+                            model_name,
                             timings,
                         )
                         yield usage_chunk
-                        xlogger.debug(
-                            f"Sent UsageStats for request {request.state.id}",
-                            usage_chunk_dict,
-                        )
+                        logger.debug(f"Sent UsageStats for request {request.state.id}")
 
             # Check if all tasks are completed
             if all(task.done() for task in gen_tasks) and gen_queue.empty():
-                xlogger.debug(f"{request_tag(request)} completion stream finished")
+                logger.debug(f"{request_tag(request)} completion stream finished")
                 yield "[DONE]"
                 break
 
@@ -403,7 +393,7 @@ async def stream_generate_completion(
         yield get_loop_detected_generator_error(str(exc))
 
     except Exception as e:
-        xlogger.error("Error during completion", str(e), details=f"\n{str(e)}")
+        logger.error(f"Error during completion \n{e}")
         yield get_generator_error("Completion aborted. Please check the server console.")
 
     finally:
@@ -463,15 +453,7 @@ async def generate_completion(
         prompts = [prompts]
 
     try:
-        xlogger.debug(
-            f"{request_tag(request)} completion payload, ID {request.state.id}",
-            {
-                "request_id": request.state.id,
-                "prompts": prompts,
-                "data": data.model_dump(mode="json"),
-                "model_path": str(model_path),
-            },
-        )
+        logger.debug(f"{request_tag(request)} completion payload, ID {request.state.id}")
 
         # Spec wants us to repeat each batch item n times
         total_n = data.n * len(prompts)
@@ -479,7 +461,7 @@ async def generate_completion(
             for n_idx in range(0, data.n):
                 idx = p_idx * data.n + n_idx
 
-                task_gen_params = data.model_copy(deep=True)
+                task_gen_params = data if total_n == 1 else data.model_copy(deep=True)
                 request_id = _parse_gen_request_id(total_n, request.state.id, idx)
 
                 gen_task = asyncio.create_task(
@@ -507,7 +489,7 @@ async def generate_completion(
             generations.append(r)
         response = _compose_response(request.state.id, generations, model_path.name, return_usage)
 
-        xlogger.debug(f"{request_tag(request)} completion finished", {"response": response})
+        logger.debug(f"{request_tag(request)} completion finished")
         return response
 
     except CancelledError:

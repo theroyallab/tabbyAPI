@@ -15,7 +15,7 @@ from common import gen_logging, sampling
 from common.args import convert_args_to_dict, init_argparser
 from common.auth import load_auth_keys
 from common.actions import run_subcommand
-from common.logger import setup_logger, xlogger
+from common.logger import setup_logger
 from common.networking import port_bind_error
 from common.optional_dependencies import check_package_version, dependencies
 from common.signals import signal_handler
@@ -168,13 +168,6 @@ def entrypoint(
     # load config (also applies logging.log_timestamps to the console)
     config.load(dict_args)
 
-    # optionally enable seqlog logging
-    if config.developer.seqlog:
-        xlogger.setup(
-            seqlog_url=config.developer.seqlog_server_url,
-            api_key=config.developer.seqlog_api_key,
-        )
-
     # A ROCm torch needs two things settled before it or Triton is imported
     from common.hardware import installed_torch_is_rocm
 
@@ -186,7 +179,7 @@ def entrypoint(
 
     # We need to configure the allocator before importing Torch
     if config.memory.cuda_malloc_async and rocm_torch:
-        xlogger.warning(
+        logger.warning(
             "memory.cuda_malloc_async is ignored on ROCm: the cudaMallocAsync "
             "allocator backend is CUDA-only."
         )
@@ -198,7 +191,7 @@ def entrypoint(
         new_alloc_config = "backend:cudaMallocAsync"
         prev_alloc_config = os.environ.get(env_key1, os.environ.get(env_key2))
         if "torch" in sys.modules and prev_alloc_config != new_alloc_config:
-            xlogger.warning(
+            logger.warning(
                 "`torch` was imported before config could be loaded. Unable to configure "
                 "allocator backend, using existing env setting: "
                 + (prev_alloc_config or "(Torch default)")
@@ -206,7 +199,7 @@ def entrypoint(
         else:
             os.environ[env_key1] = new_alloc_config
             os.environ[env_key2] = new_alloc_config
-            xlogger.info("Configured backend: cudaMallocAsync")
+            logger.info("Configured backend: cudaMallocAsync")
 
     # branch to default paths if required
     if run_subcommand(args):

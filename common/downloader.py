@@ -5,7 +5,7 @@ import shutil
 import sys
 from huggingface_hub import HfApi
 from fnmatch import fnmatch
-from common.logger import xlogger
+from loguru import logger
 from typing import List, Optional
 
 from common.status_display import status_display
@@ -81,11 +81,11 @@ async def hf_repo_download(
 
     download_path.parent.mkdir(parents=True, exist_ok=True)
 
-    xlogger.info(f"Saving {repo_id} to {str(download_path)}")
+    logger.info(f"Saving {repo_id} to {str(download_path)}")
 
     try:
         async with status_display.suspended():
-            xlogger.info(f"Starting download for {repo_id}")
+            logger.info(f"Starting download for {repo_id}")
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-c",
@@ -117,7 +117,7 @@ async def hf_repo_download(
             if process.returncode:
                 raise RuntimeError(f"Hugging Face download exited with status {process.returncode}")
 
-            xlogger.info(f"Finished download for {repo_id}")
+            logger.info(f"Finished download for {repo_id}")
             return download_path
     except (asyncio.CancelledError, Exception):
         if download_path.is_dir():

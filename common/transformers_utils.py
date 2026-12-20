@@ -1,7 +1,7 @@
 import aiofiles
 import json
 import pathlib
-from common.logger import xlogger
+from loguru import logger
 from pydantic import BaseModel
 from typing import ClassVar, Dict, List, Optional, Set, Union
 
@@ -211,15 +211,15 @@ class HFModel:
 
         try:
             self.generation_config = await GenerationConfig.from_directory(model_directory)
-            xlogger.debug("Found generation config file in model directory")
+            logger.debug("Found generation config file in model directory")
         except Exception:
-            xlogger.warning("Generation config file not found in model directory, skipping.")
+            logger.warning("Generation config file not found in model directory, skipping.")
 
         try:
             self.tokenizer_config = await TokenizerConfig.from_directory(model_directory)
-            xlogger.debug("Found tokenizer config file in model directory")
+            logger.debug("Found tokenizer config file in model directory")
         except Exception:
-            xlogger.warning("Tokenizer config file not found in model directory, skipping.")
+            logger.warning("Tokenizer config file not found in model directory, skipping.")
 
         return self
 

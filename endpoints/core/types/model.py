@@ -6,7 +6,7 @@ from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
 from common.config_models import LoggingConfig
-from common.logger import xlogger
+from loguru import logger
 from common.tabby_config import config
 
 
@@ -88,7 +88,7 @@ class _WarnOnUnknownFields(BaseModel):
                 continue
             close = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
             hint = f' Did you mean "{close[0]}"?' if close else ""
-            xlogger.warning(
+            logger.warning(
                 f'Ignoring unknown option "{name}" in {cls._request_label} request.{hint}'
             )
 

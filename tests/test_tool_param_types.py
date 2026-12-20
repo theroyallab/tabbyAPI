@@ -267,12 +267,12 @@ class TypedStreamingTests(unittest.TestCase):
         errors = []
         import endpoints.OAI.utils.toolcall_stream as tcs
 
-        original = tcs.xlogger.error
-        tcs.xlogger.error = lambda *a, **k: errors.append(a)
+        original = tcs.logger.error
+        tcs.logger.error = lambda *a, **k: errors.append(a)
         try:
             streamer.verify(text, "test")
         finally:
-            tcs.xlogger.error = original
+            tcs.logger.error = original
         self.assertEqual(errors, [])
 
     def test_factory(self):

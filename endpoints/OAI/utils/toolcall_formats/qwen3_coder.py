@@ -1,6 +1,6 @@
 import re
 import json
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, coerce_param_value
 
@@ -50,12 +50,10 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     segments: list[tuple[str, str]] = []  # (raw, inner)
     outer_matches = list(_OUTER.finditer(text))
     if outer_matches:
-        is_wrapped = False
         for m in outer_matches:
             segments.append((m.group(0), m.group(1)))
     else:
         # No outer wrapper — look for bare <function=...> blocks
-        is_wrapped = True
         segments = [(text, text)]
 
     results = []
@@ -77,8 +75,5 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
             args_json = json.dumps(args, ensure_ascii=False)
             results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
 
-    xlogger.debug(
-        f"qwen3_coder: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results, "is_wrapped": is_wrapped},
-    )
+    logger.debug(f"qwen3_coder: Parsed {len(results)} tool calls")
     return results

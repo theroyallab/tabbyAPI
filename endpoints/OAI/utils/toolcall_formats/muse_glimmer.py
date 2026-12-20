@@ -1,7 +1,7 @@
 import json
 import re
 
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -78,13 +78,7 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
 
     if not opens and "<|message|>" in text:
-        xlogger.warning(
-            "muse_glimmer: Tool message contains no parseable <atem:invoke> block",
-            {"raw_text": text},
-        )
+        logger.warning("muse_glimmer: Tool message contains no parseable <atem:invoke> block")
 
-    xlogger.debug(
-        f"muse_glimmer: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
+    logger.debug(f"muse_glimmer: Parsed {len(results)} tool calls")
     return results

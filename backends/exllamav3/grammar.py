@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 import json
 from typing import Callable, Collection, List, Optional
-import traceback
 
 import torch
 from exllamav3 import (
@@ -11,7 +10,7 @@ from exllamav3 import (
 )
 from exllamav3.generator.filter.filter import FJ_PASS
 from common.errors import GrammarParseError
-from common.logger import xlogger
+from loguru import logger
 
 
 def _llguidance_ready() -> bool:
@@ -167,9 +166,8 @@ class ExLlamaV3Grammar:
                 )
             except Exception:
                 # Fall through to the plain schema, which reports any problem with it
-                xlogger.debug(
-                    "JSON schema did not compile with a whitespace prefix; using it alone.",
-                    {"exception": traceback.format_exc()},
+                logger.debug(
+                    "JSON schema did not compile with a whitespace prefix; using it alone."
                 )
 
         if lmfilter is not None:
@@ -184,10 +182,9 @@ class ExLlamaV3Grammar:
                 json_schema=schema,
             )
         except Exception as exc:
-            xlogger.error(
+            logger.error(
                 "JSON schema could not be compiled; rejecting the request instead "
-                "of generating without the constraint.",
-                {"schema": schema, "exception": traceback.format_exc()},
+                "of generating without the constraint."
             )
             if not _llguidance_ready():
                 raise
@@ -211,10 +208,9 @@ class ExLlamaV3Grammar:
                 regex=pattern,
             )
         except Exception as exc:
-            xlogger.error(
+            logger.error(
                 "Regex pattern could not be compiled; rejecting the request instead "
-                "of generating without the constraint.",
-                {"pattern": pattern, "exception": traceback.format_exc()},
+                "of generating without the constraint."
             )
             if not _llguidance_ready():
                 raise
@@ -244,10 +240,9 @@ class ExLlamaV3Grammar:
                 **{grammar_kind: grammar_string},
             )
         except Exception as exc:
-            xlogger.error(
+            logger.error(
                 f"{grammar_kind} could not be compiled; rejecting the request instead "
-                "of generating without the constraint.",
-                {"grammar_string": grammar_string, "exception": traceback.format_exc()},
+                "of generating without the constraint."
             )
             if not _llguidance_ready():
                 raise

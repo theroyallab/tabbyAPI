@@ -1,5 +1,5 @@
 import sys
-from common.logger import xlogger
+from loguru import logger
 
 SHUTTING_DOWN: bool = False
 
@@ -21,7 +21,7 @@ def signal_handler(*_):
     if SHUTTING_DOWN:
         return
 
-    xlogger.warning("Shutdown signal called. Exiting gracefully.")
+    logger.warning("Shutdown signal called. Exiting gracefully.")
     SHUTTING_DOWN = True
 
     # If uvicorn already served and shut down, return so entrypoint_async

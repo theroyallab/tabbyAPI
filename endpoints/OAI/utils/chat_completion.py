@@ -15,7 +15,7 @@ from common.errors import (
     LoopDetectedError,
     LoopDetectedHTTPException,
 )
-from common.logger import xlogger
+from loguru import logger
 import re
 
 from common import model
@@ -162,7 +162,7 @@ def _resolve_start_in_reasoning(prompt: str, data: ChatCompletionRequest) -> boo
         return False
 
     guess = _start_in_reasoning_mode(prompt, _user_suffix_len(data))
-    xlogger.debug(f"start_in_reasoning auto guess: {guess}")
+    logger.debug(f"start_in_reasoning auto guess: {guess}")
     return guess
 
 
@@ -429,12 +429,11 @@ async def format_messages_with_template(
                 if isinstance(args, str):
                     try:
                         func["arguments"] = json.loads(args)
-                        # xlogger.debug("Parsed tool call", {"func": func})
+                        # logger.debug(f"Parsed tool call: {func}")
                     except (json.JSONDecodeError, ValueError):
-                        xlogger.warning(
+                        logger.warning(
                             "Failed to parse tool_call arguments JSON "
-                            "string to dict, keeping as string",
-                            {"args": args},
+                            "string to dict, keeping as string"
                         )
 
     # Sort parallel tool results into tool call order for templates that
@@ -709,7 +708,7 @@ async def apply_chat_template(data: ChatCompletionRequest):
             if data.add_generation_prompt or data.continue_final_message:
                 prompt += data.response_prefix
             else:
-                xlogger.warning(
+                logger.warning(
                     "Could not add response prefix because add_generation_prompt is False"
                 )
 
@@ -760,10 +759,7 @@ def _parse_tool_calls(
 
     if len(parsed):
         num = len(parsed)
-        xlogger.info(
-            f"{label}: parsed {num} tool call{'' if num == 1 else 's'} ({tool_format})",
-            {"tool_format": tool_format, "parsed": parsed, "dumped": dumped},
-        )
+        logger.info(f"{label}: parsed {num} tool call{'' if num == 1 else 's'} ({tool_format})")
     return dumped
 
 
@@ -904,7 +900,7 @@ async def _chat_stream_collector(
     if budget is not None:
         budget_injection = _reasoning_budget_injection(mc, budget_message)
         if budget_injection is None:
-            xlogger.debug(
+            logger.debug(
                 "A reasoning budget was requested but the model has no reasoning format; ignoring."
             )
     # Reasoning continued from the request counts as spent, as in llama.cpp
@@ -989,10 +985,9 @@ async def _chat_stream_collector(
                 reasoning_tokens += len(generation.get("token_ids") or [])
                 if reasoning_tokens >= budget:
                     if mc.constrain_generation_output(request_id, budget_injection):
-                        xlogger.debug(
+                        logger.debug(
                             f"Reasoning budget of {budget} tokens exhausted; "
-                            "forcing the end of the reasoning phase.",
-                            {"injection": budget_injection},
+                            "forcing the end of the reasoning phase."
                         )
                     budget_injection = None
 
@@ -1032,7 +1027,7 @@ async def _chat_stream_collector(
                         # authoritative parse and close the finish reason.
                         tool_streamer.verify(full_tool, label)
                         names = tool_streamer.names
-                        xlogger.info(
+                        logger.info(
                             f"{label}: streamed {len(names)} tool call"
                             f"{'' if len(names) == 1 else 's'} ({tool_format}): " + ", ".join(names)
                         )
@@ -1081,16 +1076,11 @@ async def stream_generate_chat_completion(
     gen_queue = asyncio.Queue()
     gen_tasks: List[asyncio.Task] = []
     return_usage = data.stream_options and data.stream_options.include_usage
+    model_name = model_path.name
 
     try:
-        xlogger.debug(
-            f"{request_tag(request)} chat completion (stream) payload, ID {request.state.id}",
-            {
-                "request_id": request.state.id,
-                "prompt": prompt,
-                "data": data.model_dump(mode="json"),
-                "model_path": str(model_path),
-            },
+        logger.debug(
+            f"{request_tag(request)} chat completion (stream) payload, ID {request.state.id}"
         )
 
         # Determine if we're streaming content or reasoning_content to start with
@@ -1105,7 +1095,7 @@ async def stream_generate_chat_completion(
         # Create a stream collector for each choice
         remaining_n = data.n
         for idx in range(0, data.n):
-            task_gen_params = data.model_copy(deep=True)
+            task_gen_params = data if data.n == 1 else data.model_copy(deep=True)
             request_id = _parse_gen_request_id(data.n, request.state.id, idx)
             gen_task = asyncio.create_task(
                 _chat_stream_collector(
@@ -1141,7 +1131,7 @@ async def stream_generate_chat_completion(
             chunk, chunk_dict, finish_reason, is_empty = _compose_serialize_stream_chunk(
                 request.state.id,
                 generation,
-                model_path.name,
+                model_name,
                 suppress_finish,
                 None if suppress_finish else timings,
                 include_role=generation.get("index") not in role_sent,
@@ -1162,18 +1152,15 @@ async def stream_generate_chat_completion(
                             aggregate_usage_stats(usage_stats_list),
                             generation["index"],
                             finish_reason,
-                            model_path.name,
+                            model_name,
                             timings,
                         )
                         yield usage_chunk
-                        xlogger.debug(
-                            f"Sent UsageStats for request {request.state.id}",
-                            usage_chunk_dict,
-                        )
+                        logger.debug(f"Sent UsageStats for request {request.state.id}")
 
             # Check if all tasks are completed
             if all(task.done() for task in gen_tasks) and gen_queue.empty():
-                xlogger.debug(f"{request_tag(request)} chat completion stream finished")
+                logger.debug(f"{request_tag(request)} chat completion stream finished")
                 yield "[DONE]"
                 break
 
@@ -1190,7 +1177,7 @@ async def stream_generate_chat_completion(
         yield get_loop_detected_generator_error(str(exc))
 
     except Exception as e:
-        xlogger.error("Error during chat completion", str(e), details=f"\n{str(e)}")
+        logger.error(f"Error during chat completion \n{e}")
         yield get_generator_error("Chat completion aborted. Please check the server console.")
 
     finally:
@@ -1209,22 +1196,14 @@ async def generate_chat_completion(
     return_usage = True  # non-streaming responses always carry usage
 
     try:
-        xlogger.debug(
-            f"{request_tag(request)} chat completion payload, ID {request.state.id}",
-            {
-                "request_id": request.state.id,
-                "prompt": prompt,
-                "data": data.model_dump(mode="json"),
-                "model_path": str(model_path),
-            },
-        )
+        logger.debug(f"{request_tag(request)} chat completion payload, ID {request.state.id}")
 
         # Determine if we're generating content or reasoning_content to start with
         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
 
         # Create a stream collector for each choice
         for idx in range(0, data.n):
-            task_gen_params = data.model_copy(deep=True)
+            task_gen_params = data if data.n == 1 else data.model_copy(deep=True)
             request_id = _parse_gen_request_id(data.n, request.state.id, idx)
             gen_task = asyncio.create_task(
                 _chat_stream_collector(
@@ -1253,7 +1232,7 @@ async def generate_chat_completion(
             generations.append(r)
         response = _compose_response(request.state.id, generations, model_path.name, return_usage)
 
-        xlogger.debug(f"{request_tag(request)} chat completion finished", {"response": response})
+        logger.debug(f"{request_tag(request)} chat completion finished")
         return response
 
     except CancelledError:

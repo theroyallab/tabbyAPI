@@ -54,7 +54,7 @@ import re
 from typing import Optional
 from uuid import uuid4
 
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.utils.toolcall_formats import qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.common import coerce_param_value
 from endpoints.OAI.utils.tools import canonical_format_name
@@ -185,10 +185,7 @@ class ToolCallDeltaEmitter:
         if key in self._keys:
             # The end-of-stream parser keeps the last occurrence; the
             # duplicate key we stream still parses to the same dict.
-            xlogger.debug(
-                "Duplicate parameter in tool call stream",
-                {"function": self._names[self._index], "key": key},
-            )
+            logger.debug("Duplicate parameter in tool call stream")
         self._keys.add(key)
         self._declared = self.param_types.get(self._names[self._index], {}).get(key)
         self._raw = ""
@@ -236,10 +233,7 @@ class ToolCallDeltaEmitter:
             final = json.dumps(self._text_value(), ensure_ascii=False)
             streamed = '"' + _esc(self._sent) + '"'
             if final != streamed:
-                xlogger.error(
-                    "Tool-call delta stream diverged from value at parameter close",
-                    {"function": self._names[self._index], "key": self._param_key},
-                )
+                logger.error("Tool-call delta stream diverged from value at parameter close")
             self._emit(deltas, self._arg_fragment('"'))
         else:
             value = (
@@ -285,10 +279,9 @@ class ToolCallDeltaEmitter:
                 for (n1, a1), (n2, a2) in zip(mine, theirs, strict=False)
             )
             if parsed_equal:
-                xlogger.debug(
+                logger.debug(
                     f"Tool-call delta stream differs byte-wise but parses equal "
-                    f"for {label} (duplicate parameter keys?)",
-                    {"streamed": mine, "authoritative": theirs},
+                    f"for {label} (duplicate parameter keys?)"
                 )
             else:
                 # The common cause in practice: generation was cut off inside a
@@ -301,12 +294,11 @@ class ToolCallDeltaEmitter:
                         "probably truncated, and the end-of-stream parser drops "
                         "a function block without a closing tag)"
                     )
-                xlogger.error(
-                    f"Tool-call delta stream differs from end-of-stream parse for {label}{hint}",
-                    {"streamed": mine, "authoritative": theirs},
+                logger.error(
+                    f"Tool-call delta stream differs from end-of-stream parse for {label}{hint}"
                 )
         except Exception as exc:  # never fail the stream on verification
-            xlogger.debug(f"Tool-call delta verification skipped: {exc}")
+            logger.debug(f"Tool-call delta verification skipped: {exc}")
 
 
 _FUNC_OPEN = re.compile(r"<function=([^>\s]+)[^>]*>")
@@ -467,7 +459,7 @@ class QwenToolCallDeltaStreamer:
         try:
             authoritative = qwen3_coder.parse_toolcalls(full_tool, param_types=self.param_types)
         except Exception as exc:  # never fail the stream on verification
-            xlogger.debug(f"Tool-call delta verification skipped: {exc}")
+            logger.debug(f"Tool-call delta verification skipped: {exc}")
             return
         self.emitter.verify(authoritative, label)
 

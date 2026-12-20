@@ -9,7 +9,6 @@ import sys
 import traceback
 from fastapi import Depends, HTTPException, Request
 from loguru import logger
-from common.logger import xlogger
 from pydantic import BaseModel
 from typing import Optional
 from uuid import uuid4
@@ -83,7 +82,7 @@ def handle_request_error(
 
     # Log the error and provided message to the console
     if trace and exc_info:
-        xlogger.error("Error", {"trace": trace, "message": message}, details=trace)
+        logger.error(f"Error {trace}")
 
     logger.error(f"Sent to request: {message}")
 
@@ -93,7 +92,7 @@ def handle_request_error(
 def handle_request_disconnect(message: str):
     """Wrapper for handling for request disconnection."""
 
-    xlogger.error(message)
+    logger.error(message)
 
 
 class DisconnectHandler:
@@ -159,7 +158,7 @@ class DisconnectHandler:
 
         # Log and raise
         if not self._reported:
-            xlogger.warning(f"{self.description}: client disconnected, generation cancelled")
+            logger.warning(f"{self.description}: client disconnected, generation cancelled")
             self._reported = True
 
         raise asyncio.CancelledError(f"{self.description}: client disconnected")
@@ -283,14 +282,8 @@ async def log_request(request: Request):
     )
 
     # Keep API keys, admin keys and tokens (e.g. a download's HF token) out of
-    # the log, and out of Seq, which used to get the raw ASGI scope
+    # the log
     headers = redact_headers(request.headers, CREDENTIAL_HEADERS)
-    log_extra = {
-        "id": request.state.id,
-        "method": request.method,
-        "url": str(request.url),
-        "headers": headers,
-    }
 
     log_message = [f"{request_tag(request)} {request.method} request (ID {request.state.id}):"]
     log_message.append(f"URL: {request.url}")
@@ -300,10 +293,9 @@ async def log_request(request: Request):
         body_bytes = await request.body()
         if body_bytes:
             body = redact_sensitive_values(json.loads(body_bytes.decode("utf-8")))
-            log_extra["body"] = body
             log_message.append(f"Body: {body}")
 
-    xlogger.info("Request", log_extra, details="\n".join(log_message))
+    logger.info("Request " + "\n".join(log_message))
 
 
 def get_global_depends():

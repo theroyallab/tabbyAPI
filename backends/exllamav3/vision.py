@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Iterable, Optional
 
 from common.optional_dependencies import dependencies
 from common.image_util import get_image
-from common.logger import xlogger
+from loguru import logger
 
 # Since this is used outside the Exl3 backend, the dependency
 # may be optional
@@ -141,20 +141,11 @@ async def get_image_embedding_exl3(
     cached = image_embedding_cache.put(key, url, embedding, protected)
     size = embedding_nbytes(embedding)
 
-    xlogger.debug(
+    logger.debug(
         f"Created MMEmbedding: {embedding.mm_length} tokens, {size / (1024 * 1024):.1f} MB, "
         f"{'cached' if cached else 'not cached'} "
         f"({len(image_embedding_cache)} entries, "
-        f"{image_embedding_cache.size_bytes / (1024 * 1024):.0f} MB in cache)",
-        {
-            "text_alias": embedding.text_alias,
-            "metadata": embedding.metadata,
-            "token_length": embedding.mm_length,
-            "size_bytes": size,
-            "cached": cached,
-            "cache_entries": len(image_embedding_cache),
-            "cache_size_bytes": image_embedding_cache.size_bytes,
-        },
+        f"{image_embedding_cache.size_bytes / (1024 * 1024):.0f} MB in cache)"
     )
 
     return embedding, cached

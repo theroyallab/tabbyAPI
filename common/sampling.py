@@ -6,7 +6,7 @@ import pathlib
 from pydantic_core import ValidationError
 from ruamel.yaml import YAML
 from copy import deepcopy
-from common.logger import xlogger
+from loguru import logger
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -455,7 +455,7 @@ class BaseSamplerRequest(BaseModel):
         checked = {}
         for name, value in v.items():
             if name not in REASONING_OVERRIDE_FIELDS:
-                xlogger.warning(
+                logger.warning(
                     f'Ignoring "{name}" in reasoning_override: '
                     + (
                         "it applies to the whole response and can't differ for reasoning."
@@ -479,7 +479,7 @@ class BaseSamplerRequest(BaseModel):
         """Fixes instance if Top-K is -1."""
 
         if v == -1:
-            xlogger.warning("Provided a top-k value of -1. Converting to 0 instead.")
+            logger.warning("Provided a top-k value of -1. Converting to 0 instead.")
             return 0
 
         return v
@@ -512,7 +512,7 @@ class BaseSamplerRequest(BaseModel):
         try:
             return json.loads(v) if isinstance(v, str) else v
         except Exception:
-            xlogger.warning("Could not parse DRY sequence breakers. Using an empty array.")
+            logger.warning("Could not parse DRY sequence breakers. Using an empty array.")
             return []  # Return empty list if parsing fails
 
     @model_validator(mode="after")
@@ -572,7 +572,7 @@ class BaseSamplerRequest(BaseModel):
             active.append("min_temp/max_temp")
 
         if active:
-            xlogger.warning(
+            logger.warning(
                 "Ignoring sampler params not supported by the exllamav3 backend: "
                 + ", ".join(active)
             )
@@ -739,7 +739,7 @@ def validate_inline_overrides(inline: Optional[dict], where: str) -> dict:
                 '"override" key (and optionally "force" / "additive")'
             )
         if name not in BaseSamplerRequest.model_fields:
-            xlogger.warning(f'Skipping unknown sampler override key "{name}" in {where}')
+            logger.warning(f'Skipping unknown sampler override key "{name}" in {where}')
             continue
         checked[name] = value
 
@@ -771,9 +771,7 @@ def validate_reasoning_overrides(section: Optional[dict], where: str) -> dict:
                 if name in BaseSamplerRequest.model_fields
                 else "not a known sampler setting"
             )
-            xlogger.warning(
-                f'Skipping "{name}" under {REASONING_OVERRIDE_KEY} in {where}: {reason}'
-            )
+            logger.warning(f'Skipping "{name}" under {REASONING_OVERRIDE_KEY} in {where}: {reason}')
             continue
         checked[name] = value
 
@@ -854,10 +852,7 @@ async def set_global_overrides(preset_name: Optional[str], inline: Optional[dict
     overrides_container.selected_preset = name
     overrides_from_dict(overrides)
 
-    xlogger.info(
-        _describe_layer("Sampler overrides", name, inline, overrides_container.overrides),
-        {"preset": name, "inline": inline},
-    )
+    logger.info(_describe_layer("Sampler overrides", name, inline, overrides_container.overrides))
 
 
 async def set_model_overrides(
@@ -881,11 +876,8 @@ async def set_model_overrides(
     overrides_container.model_preset = name
     overrides_container.model_overrides = filter_none_values(overrides)
 
-    xlogger.info(
-        _describe_layer(
-            "Sampler overrides for this model", name, inline, overrides, bool(defaults)
-        ),
-        {"preset": name, "inline": inline, "model_defaults": model_defaults},
+    logger.info(
+        _describe_layer("Sampler overrides for this model", name, inline, overrides, bool(defaults))
     )
 
 
@@ -947,7 +939,7 @@ def apply_forced_sampler_overrides(params: BaseSamplerRequest):
 
     for var, value in overrides_container.effective().items():
         if var not in BaseSamplerRequest.model_fields:
-            xlogger.warning(f'Skipping unknown sampler override key "{var}"')
+            logger.warning(f'Skipping unknown sampler override key "{var}"')
             continue
 
         override = deepcopy(value.get("override"))

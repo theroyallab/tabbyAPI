@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, List, Optional
 
-from common.logger import xlogger
+from loguru import logger
 
 from endpoints.OAI.types.tools import ToolCall
 from endpoints.OAI.utils.toolcall_formats import (
@@ -79,7 +79,7 @@ def _get_parser(tool_format: str):
         return None
     parser = ALL_TOOLCALL_FORMATS.get(tool_format)
     if not parser:
-        xlogger.error(f"Unknown tool format given: {tool_format}")
+        logger.error(f"Unknown tool format given: {tool_format}")
     return parser
 
 
@@ -289,9 +289,7 @@ def parse_toolcalls(
         return parser.parse_toolcalls(tool_calls_str)
 
     except Exception as e:
-        xlogger.error(
-            "ToolCallProcessor.parse: Failed to parse tool calls",
-            {"tool_format": tool_format, "e": str(e)},
-            details=f"(format={tool_format}): {e}",
+        logger.error(
+            f"ToolCallProcessor.parse: Failed to parse tool calls (format={tool_format}): {e}"
         )
         return []

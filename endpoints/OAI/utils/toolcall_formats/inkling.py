@@ -1,7 +1,7 @@
 import json
 import re
 
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -51,23 +51,17 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         try:
             call = json.loads(body)
         except (json.JSONDecodeError, ValueError):
-            xlogger.warning(
-                "inkling: Tool call is not valid JSON and was dropped",
-                {"raw_text": body},
-            )
+            logger.warning("inkling: Tool call is not valid JSON and was dropped")
             continue
 
         if not isinstance(call, dict):
-            xlogger.warning(
-                "inkling: Tool call is not a JSON object and was dropped",
-                {"raw_text": body},
-            )
+            logger.warning("inkling: Tool call is not a JSON object and was dropped")
             continue
 
         name = call.get("name") if isinstance(call.get("name"), str) else None
         name = name or header_name
         if not name:
-            xlogger.warning("inkling: Tool call has no name and was dropped", {"raw_text": body})
+            logger.warning("inkling: Tool call has no name and was dropped")
             continue
 
         args = call.get("args", call.get("arguments"))
@@ -78,16 +72,10 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
             except (json.JSONDecodeError, ValueError):
                 pass
         if not isinstance(args, dict):
-            xlogger.warning(
-                f"inkling: Arguments of {name} are not an object; passing none",
-                {"raw_text": body},
-            )
+            logger.warning(f"inkling: Arguments of {name} are not an object; passing none")
             args = {}
         args_json = json.dumps(args, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=name, arguments=args_json)))
 
-    xlogger.debug(
-        f"inkling: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
+    logger.debug(f"inkling: Parsed {len(results)} tool calls")
     return results

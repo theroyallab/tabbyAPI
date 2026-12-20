@@ -293,7 +293,7 @@ class QwenToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase):
         # call, and never for the same key reused across separate calls
         # (that is what per-call _keys state is for)
         def duplicate_logs(case):
-            with patch.object(tcs.xlogger, "debug") as debug:
+            with patch.object(tcs.logger, "debug") as debug:
                 assemble(case, random.Random(1), "whole")
             return sum("Duplicate parameter" in str(c.args) for c in debug.call_args_list)
 
@@ -466,8 +466,8 @@ class MalformedSequenceTests(ToolCallContractMixin, unittest.TestCase):
                 self.assertEqual(streamer._assembled, ['{"x": 1'])
                 self.assertTrue(streamer.emitted)
                 with (
-                    patch.object(tcs.xlogger, "error") as error,
-                    patch.object(tcs.xlogger, "debug"),
+                    patch.object(tcs.logger, "error") as error,
+                    patch.object(tcs.logger, "debug"),
                 ):
                     streamer.verify(tool_text, "req")
                 error.assert_called_once()
@@ -573,8 +573,8 @@ class VerifyTests(unittest.TestCase):
     def counts(self, assembled, full_tool=None):
         """verify() with the logger captured -> (error, debug, skipped) counts."""
         with (
-            patch.object(tcs.xlogger, "error") as error,
-            patch.object(tcs.xlogger, "debug") as debug,
+            patch.object(tcs.logger, "error") as error,
+            patch.object(tcs.logger, "debug") as debug,
         ):
             self.streamer(assembled).verify(self.text if full_tool is None else full_tool, "req")
         return (
@@ -606,7 +606,7 @@ class VerifyTests(unittest.TestCase):
         # a call streamed but never closed is the one divergence that cannot
         # be avoided by streaming; the log line must name that cause
         def messages(assembled):
-            with patch.object(tcs.xlogger, "error") as error, patch.object(tcs.xlogger, "debug"):
+            with patch.object(tcs.logger, "error") as error, patch.object(tcs.logger, "debug"):
                 self.streamer(assembled).verify(self.text, "req")
             return [str(c.args[0]) for c in error.call_args_list]
 
@@ -630,7 +630,7 @@ class VerifyTests(unittest.TestCase):
     def test_unexpected_exception_is_swallowed(self):
         with patch.object(tcs, "qwen3_coder") as parser:
             parser.parse_toolcalls.side_effect = RuntimeError("boom")
-            with patch.object(tcs.xlogger, "debug") as debug:
+            with patch.object(tcs.logger, "debug") as debug:
                 self.streamer([self.good]).verify(self.text, "req")
         self.assertEqual(sum(self.SKIP_MSG in str(c.args) for c in debug.call_args_list), 1)
 
@@ -785,7 +785,7 @@ class FuzzHardeningTests(ToolCallContractMixin, unittest.TestCase):
                 with self.subTest(case=i, chunker=chunker):
                     streamer, tool_text, frames = assemble(TC_S + inner + TC_E, self.rng, chunker)
                     self.assert_frame_shape(frames)
-                    with patch.object(tcs.xlogger, "error"), patch.object(tcs.xlogger, "debug"):
+                    with patch.object(tcs.logger, "error"), patch.object(tcs.logger, "debug"):
                         streamer.verify(tool_text, "req")
 
     def test_large_single_value(self):

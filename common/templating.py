@@ -10,7 +10,7 @@ from typing import Optional
 from jinja2 import Template, TemplateError, nodes
 from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
-from common.logger import xlogger
+from loguru import logger
 from packaging import version
 
 
@@ -258,11 +258,11 @@ async def find_prompt_template(template_name, model_dir: pathlib.Path):
             if prompt_template is not None:
                 return prompt_template
         except TemplateLoadError as e:
-            xlogger.warning("TemplateLoadError", {"exception": str(e)}, details=f"{str(e)}")
+            logger.warning(f"TemplateLoadError {e}")
             continue
         except Exception:
-            xlogger.error(traceback.format_exc())
-            xlogger.warning(
+            logger.error(traceback.format_exc())
+            logger.warning(
                 "An unexpected error happened when trying to load the template. "
                 "Trying other methods."
             )

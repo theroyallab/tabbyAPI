@@ -15,7 +15,6 @@ from loguru import logger
 from pydantic import BaseModel, PrivateAttr
 from ruamel.yaml import YAML
 
-from common.logger import xlogger
 from common.utils import coalesce
 
 AUTH_FILE = "api_tokens.yml"
@@ -111,10 +110,10 @@ async def _watch_auth_file():
             try:
                 AUTH_KEYS = await _read_auth_file()
             except Exception as exc:
-                xlogger.warning(f"Failed to reload {AUTH_FILE}, keeping the previous keys: {exc}")
+                logger.warning(f"Failed to reload {AUTH_FILE}, keeping the previous keys: {exc}")
                 continue
 
-        xlogger.info(
+        logger.info(
             f"Reloaded auth keys from {AUTH_FILE} ({len(AUTH_KEYS._api_key_set)} API key(s))."
         )
 
@@ -134,7 +133,7 @@ async def load_auth_keys(disable_from_config: bool):
 
     DISABLE_AUTH = disable_from_config
     if disable_from_config:
-        xlogger.warning(
+        logger.warning(
             "Disabling authentication makes your instance vulnerable. "
             "Set the `disable_auth` flag to False in config.yml if you "
             "want to share this instance with others."
@@ -146,7 +145,7 @@ async def load_auth_keys(disable_from_config: bool):
         from common.tabby_config import config
 
         if "*" in (config.network.allowed_origins or []):
-            xlogger.warning(
+            logger.warning(
                 'With authentication disabled and `allowed_origins` left at ["*"], any '
                 "website open in a browser on this machine can send requests to this "
                 "instance and read the responses, including admin endpoints. Set "

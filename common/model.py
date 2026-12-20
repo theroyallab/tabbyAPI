@@ -7,7 +7,7 @@ import pathlib
 import traceback
 from enum import Enum
 from fastapi import HTTPException
-from common.logger import xlogger
+from loguru import logger
 from ruamel.yaml import YAML
 from typing import Optional
 
@@ -49,7 +49,7 @@ if dependencies.extras:
         embeddings_container: Optional[InfinityContainer] = None
     except Exception as exc:
         _extras_import_error = str(exc)
-        xlogger.warning(f"Embeddings are disabled because infinity-emb failed to import: {exc}")
+        logger.warning(f"Embeddings are disabled because infinity-emb failed to import: {exc}")
 
 
 class ModelType(Enum):
@@ -143,11 +143,11 @@ async def apply_load_defaults(
 
     if not inherit_defaults:
         merged_kwargs = deep_merge_dicts({"draft_model": {}}, kwargs)
-        xlogger.info(
+        logger.info(
             "The load request gives every option (inherit_defaults: false), so "
             "tabby_config.yml and use_as_default don't apply"
         )
-        xlogger.debug("Applying load defaults", {"kwargs": kwargs, "inherit_defaults": False})
+        logger.debug("Applying load defaults")
         return merged_kwargs
 
     file_config = await read_model_config_file(model_path)
@@ -158,14 +158,14 @@ async def apply_load_defaults(
         if file_config["model"]:
             inline_overrides.update(file_config["model"])
         else:
-            xlogger.warning(
+            logger.warning(
                 'Cannot find inline model overrides. Make sure they are nested under a "model:" key'
             )
 
         if file_config["draft_model"]:
             inline_overrides["draft_model"] = file_config["draft_model"]
 
-        xlogger.info(f"Applying model overrides from {model_path / MODEL_CONFIG_FILE}")
+        logger.info(f"Applying model overrides from {model_path / MODEL_CONFIG_FILE}")
 
     defaults = use_as_default_settings()
     if request_wins:
@@ -173,16 +173,7 @@ async def apply_load_defaults(
     else:
         merged_kwargs = deep_merge_dicts(defaults, kwargs, inline_overrides)
 
-    xlogger.debug(
-        "Applying load defaults",
-        {
-            "kwargs": kwargs,
-            "defaults": defaults,
-            "inline_overrides": inline_overrides,
-            "request_wins": request_wins,
-            "merged_kwargs": merged_kwargs,
-        },
-    )
+    logger.debug("Applying load defaults")
     return merged_kwargs
 
 
@@ -207,11 +198,11 @@ async def unload_failed_container(failed_container, exc: Exception):
     # their locals keeps the traceback printable but lets the memory go
     traceback.clear_frames(exc.__traceback__)
 
-    xlogger.info("Model load failed, releasing the partially loaded model.")
+    logger.info("Model load failed, releasing the partially loaded model.")
     try:
         await failed_container.unload(skip_wait=True)
     except Exception as unload_exc:
-        xlogger.warning(f"Could not release the partially loaded model: {unload_exc}")
+        logger.warning(f"Could not release the partially loaded model: {unload_exc}")
 
 
 async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, **kwargs):
@@ -231,7 +222,7 @@ async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, *
             loaded_model_dir = container.model_dir
 
             if loaded_model_dir.resolve() == model_path.resolve() and container.loaded:
-                xlogger.info(f'Model "{loaded_model_dir.name}" is already loaded')
+                logger.info(f'Model "{loaded_model_dir.name}" is already loaded')
 
                 # Emit a terminal progress event so API clients always
                 # see a "finished" status even when no load was needed
@@ -239,7 +230,7 @@ async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, *
                 return
 
             if container.loaded:
-                xlogger.info("Unloading existing model.")
+                logger.info("Unloading existing model.")
                 await unload_model()
 
         # Reset to prepare for a new container
@@ -353,7 +344,7 @@ def generation_config_defaults(hf_model: HFModel, enabled: bool) -> dict:
 
     values = hf_model.generation_config.sampler_defaults() if hf_model.generation_config else {}
     if not values:
-        xlogger.info(
+        logger.info(
             "generation_config.json sets no sampling parameters; the configured sampler "
             "overrides apply unchanged."
         )
@@ -363,7 +354,7 @@ def generation_config_defaults(hf_model: HFModel, enabled: bool) -> dict:
         try:
             BaseSamplerRequest.model_validate({name: value})
         except ValueError as exc:
-            xlogger.warning(
+            logger.warning(
                 f"Ignoring {name} {value!r} from generation_config.json: {exc.errors()[0]['msg']}"
             )
             del values[name]
@@ -415,7 +406,7 @@ async def load_embedding_model(model_path: pathlib.Path, **kwargs):
                 f'Embeddings model "{loaded_model_dir.name}" is already loaded! Aborting.'
             )
 
-        xlogger.info("Unloading existing embeddings model.")
+        logger.info("Unloading existing embeddings model.")
         await unload_embedding_model()
 
     # Reset to prepare for a new container

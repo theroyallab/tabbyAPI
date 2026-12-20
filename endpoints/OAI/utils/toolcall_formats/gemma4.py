@@ -1,6 +1,6 @@
 import re
 import json
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -66,8 +66,8 @@ def _gemma_to_json(raw_args: str) -> dict:
     # 5. Native parse (acts as structural validation + converts true/false/null safely)
     try:
         return json.loads(text)
-    except json.JSONDecodeError as e:
-        xlogger.debug("gemma4: JSON decoding failed for raw args", {"text": text, "error": str(e)})
+    except json.JSONDecodeError:
+        logger.debug("gemma4: JSON decoding failed for raw args")
         return {}
 
 
@@ -84,8 +84,5 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         args_json = json.dumps(args_dict, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
 
-    xlogger.debug(
-        f"gemma4: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
+    logger.debug(f"gemma4: Parsed {len(results)} tool calls")
     return results

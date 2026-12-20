@@ -1,7 +1,7 @@
 import json
 import re
 
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -78,7 +78,5 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
             )
         )
 
-    xlogger.debug(
-        f"hermes: Parsed {len(results)} tool calls", {"raw_text": text, "results": results}
-    )
+    logger.debug(f"hermes: Parsed {len(results)} tool calls")
     return results

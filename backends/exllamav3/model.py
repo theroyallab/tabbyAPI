@@ -54,7 +54,7 @@ from common.errors import (
     LoopDetectedError,
     validate_context_requirements,
 )
-from common.logger import xlogger
+from loguru import logger
 from common.metrics import MetricsManager
 from common.model_meta import read_model_meta
 from common.multimodal import MultimodalEmbeddingWrapper
@@ -84,6 +84,11 @@ from endpoints.OAI.utils.tools import (
 # An entry holds the prompt text and its ids (8 bytes per token), so the cache
 # tops out around 100 MB with twenty 500k-token prompts
 ENCODE_CACHE_ENTRIES = 20
+
+# Prompts at or above this character length are tokenized on a worker thread
+# so Rust's tokenizers backend (which releases the GIL) doesn't block the event
+# loop or stall active generations while encoding large contexts.
+ENCODE_THREAD_THRESHOLD_CHARS = 4096
 
 
 def _merge_stream_results(results: List[dict]) -> dict:
@@ -191,14 +196,14 @@ def disk_cache_kwargs(memory_config) -> dict:
         return {}
 
     if not engine_supports_disk_cache():
-        xlogger.warning(
+        logger.warning(
             "disk_cache_dir needs ExLlamaV3 1.6.2 or later; the installed version "
             "has no disk cache tier. Continuing without it."
         )
         return {}
 
     if not memory_config.sysmem_kv_cache:
-        xlogger.warning(
+        logger.warning(
             "disk_cache_dir is set but sysmem_kv_cache is 0. The disk cache writes "
             "through from the system memory K/V cache, so it needs one. "
             "Continuing without the disk cache."
@@ -347,15 +352,7 @@ class ExllamaV3Container:
         _hf = hf_model.hf_config
         _tok = hf_model.tokenizer_config
         _gen = hf_model.generation_config
-        xlogger.debug(
-            "Creating ExLlamaV3 model instance",
-            {
-                "kwargs": kwargs,
-                "hf_config": _hf.model_dump(mode="json") if _hf else {},
-                "tokenizer_config": _tok.model_dump(mode="json") if _tok else {},
-                "generation_config": _gen.model_dump(mode="json") if _gen else {},
-            },
-        )
+        logger.debug("Creating ExLlamaV3 model instance")
 
         self = cls()
 
@@ -415,9 +412,9 @@ class ExllamaV3Container:
                 or self.config.infer_params.moe_cpu_split
                 or draft_offloads
             ):
-                xlogger.info("Using a pinned expert arena for CPU MoE (cpu_moe_pinned_arena).")
+                logger.info("Using a pinned expert arena for CPU MoE (cpu_moe_pinned_arena).")
             elif cpu_moe_pinned_arena:
-                xlogger.warning(
+                logger.warning(
                     "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers, "
                     "cpu_moe_split_experts or their draft_* counterparts."
                 )
@@ -427,13 +424,13 @@ class ExllamaV3Container:
         # the model weights are loaded
         if unwrap(kwargs.get("ngram_ram"), False):
             self.config.infer_params.ngram_stream_from_disk = False
-            xlogger.info("Loading n-gram embeddings into system RAM (ngram_ram).")
+            logger.info("Loading n-gram embeddings into system RAM (ngram_ram).")
 
         # Stream token embedding rows from disk per forward instead of holding
         # the table in system RAM. Must be set before the weights are loaded
         if unwrap(kwargs.get("embed_stream_from_disk"), False):
             self.config.infer_params.embed_stream_from_disk = True
-            xlogger.info("Streaming token embeddings from disk (embed_stream_from_disk).")
+            logger.info("Streaming token embeddings from disk (embed_stream_from_disk).")
 
         # Prepare vision model if requested in config
         self.vision_model = None
@@ -444,17 +441,17 @@ class ExllamaV3Container:
             if "vision" in self.config.model_classes:
                 self.vision_model = Model.from_config(self.config, component="vision")
                 if self.config.infer_params.vision_pinned:
-                    xlogger.info("Keeping vision model weights in system RAM (vision_offload).")
+                    logger.info("Keeping vision model weights in system RAM (vision_offload).")
                 image_embedding_cache.configure(config.memory.sysmem_multimodal_cache)
             else:
-                xlogger.warning(
+                logger.warning(
                     "The provided model does not have vision capabilities that are "
                     "supported by ExllamaV3. Vision input is disabled."
                 )
                 self.use_vision = False
         else:
             if "vision" in self.config.model_classes:
-                xlogger.info(
+                logger.info(
                     "The provided model has vision capabilities, vision is disabled in config."
                 )
 
@@ -504,7 +501,7 @@ class ExllamaV3Container:
 
         # Always disable draft if params are incorrectly configured
         if draft_mode == "model" and draft_args and draft_model_name is None:
-            xlogger.warning(
+            logger.warning(
                 "Draft model is disabled because a model name "
                 "wasn't provided. Please check your config.yml!"
             )
@@ -515,7 +512,7 @@ class ExllamaV3Container:
                 self.draft_model_dir = self.model_dir
                 self.draft_config = self.config
                 self.draft_model = Model.from_config(self.draft_config, component="mtp")
-                xlogger.info("Using main model MTP component for drafting")
+                logger.info("Using main model MTP component for drafting")
             else:
                 draft_model_path = pathlib.Path(unwrap(draft_args.get("draft_model_dir"), "models"))
                 draft_model_path = draft_model_path / draft_model_name
@@ -525,13 +522,13 @@ class ExllamaV3Container:
                     self.config.infer_params, "moe_cpu_pinned_arena", False
                 )
                 self.draft_model = Model.from_config(self.draft_config)
-                xlogger.info(f"Using draft model: {str(draft_model_path.resolve())}")
+                logger.info(f"Using draft model: {str(draft_model_path.resolve())}")
 
             # Such a drafter (a Gemma4 assistant, Hy4-Flash's MTP head) loads
             # inside the target's load, next to the layers it reads, so it has
             # no split of its own
             if self.draft_model.caps.get("load_with_target") and self.draft_gpu_split:
-                xlogger.warning(
+                logger.warning(
                     "draft_gpu_split is ignored for this draft model, which loads "
                     "alongside its target model."
                 )
@@ -542,21 +539,21 @@ class ExllamaV3Container:
             self.draft_model = None
             self.draft_cache = None
             if self.ngram_match_min:
-                xlogger.info(
+                logger.info(
                     f"Using n-gram drafting with minimum match length {self.ngram_match_min}"
                 )
         if self.hybrid_draft_tokens:
-            xlogger.info(
+            logger.info(
                 f"Using hybrid drafting: {self.hybrid_draft_tokens} tokens drafted from a "
                 "matching earlier passage of the context."
             )
         if self.draft_max_rows:
-            xlogger.info(
+            logger.info(
                 f"Draft windows are trimmed to keep speculative rounds within "
                 f"{self.draft_max_rows} decoding rows (draft_max_rows)."
             )
         if self.sparse_draft_head and not self.use_draft_model:
-            xlogger.warning("sparse_draft_head needs a draft model or MTP drafting and is ignored.")
+            logger.warning("sparse_draft_head needs a draft model or MTP drafting and is ignored.")
             self.sparse_draft_head = 0
 
         # Turn off GPU split if the user is using 1 GPU
@@ -578,7 +575,7 @@ class ExllamaV3Container:
         # Set GPU split options
         if gpu_count == 1:
             self.gpu_split_auto = False
-            xlogger.info("Disabling GPU split because one GPU is in use.")
+            logger.info("Disabling GPU split because one GPU is in use.")
         else:
             # Set tensor parallel
             if use_tp:
@@ -587,7 +584,7 @@ class ExllamaV3Container:
 
                 if tp_backend == "nccl" and not exllama_supports_nccl():
                     unsupported_message = "NCCL is not available. Falling back to native backend."
-                    xlogger.warning(unsupported_message)
+                    logger.warning(unsupported_message)
                     tp_backend = "native"
 
                 self.tp_backend = tp_backend
@@ -597,7 +594,7 @@ class ExllamaV3Container:
 
                 # The sparse drafting head only exists for layer-split loads
                 if self.sparse_draft_head:
-                    xlogger.warning(
+                    logger.warning(
                         "sparse_draft_head is not available in tensor parallel mode and is ignored."
                     )
                     self.sparse_draft_head = 0
@@ -619,9 +616,9 @@ class ExllamaV3Container:
         # either a reserve or a split, so the reserve is dropped for that model
         if autosplit_reserve_megabytes != default_reserve:
             if self.gpu_split:
-                xlogger.warning("autosplit_reserve is ignored when gpu_split is set.")
+                logger.warning("autosplit_reserve is ignored when gpu_split is set.")
             if self.draft_gpu_split:
-                xlogger.warning(
+                logger.warning(
                     "autosplit_reserve is ignored for the draft model when draft_gpu_split is set."
                 )
 
@@ -637,7 +634,7 @@ class ExllamaV3Container:
                 "All NVIDIA GPUs must be turing (20 series) or newer."
             )
 
-            xlogger.warning(gpu_unsupported_message)
+            logger.warning(gpu_unsupported_message)
 
             raise RuntimeError(gpu_unsupported_message)
 
@@ -653,9 +650,7 @@ class ExllamaV3Container:
             max_seq_len_source = "configured"
             max_seq_len = max_seq_len_user
         else:
-            xlogger.warning(
-                f"max_seq_len is undefined. Defaulting to {max_seq_len_default} tokens."
-            )
+            logger.warning(f"max_seq_len is undefined. Defaulting to {max_seq_len_default} tokens.")
             max_seq_len = max_seq_len_default
             max_seq_len_source = "fallback"
 
@@ -665,14 +660,14 @@ class ExllamaV3Container:
         if cache_size_user:
             cache_size = self.adjust_cache_size(cache_size_user)
         else:
-            xlogger.warning(
+            logger.warning(
                 f"cache_size is undefined. Defaulting to {cache_size_default} tokens. "
                 f"You should ideally configure cache_size explicitly."
             )
             cache_size = cache_size_default
 
         if max_seq_len > cache_size:
-            xlogger.warning(
+            logger.warning(
                 f"The given max_seq_len ({max_seq_len}) is larger than the cache size "
                 f"and will be limited to {cache_size} tokens."
             )
@@ -681,7 +676,7 @@ class ExllamaV3Container:
         self.max_seq_len = max_seq_len
         self.cache_size = cache_size
 
-        xlogger.info(
+        logger.info(
             f"Context: max_seq_len {max_seq_len:,} tokens ({max_seq_len_source}), "
             f"cache_size {cache_size:,} tokens"
         )
@@ -697,7 +692,7 @@ class ExllamaV3Container:
             self.recurrent_checkpoint_interval is not None
             or self.recurrent_checkpoint_interval_pp is not None
         ) and not self.model.caps.get("recurrent_states"):
-            xlogger.warning(
+            logger.warning(
                 "recurrent_checkpoint_interval settings are ignored because "
                 "the model has no recurrent layers."
             )
@@ -710,10 +705,10 @@ class ExllamaV3Container:
         cache_mode_default = "FP16"
         self.cache_mode = unwrap(kwargs.get("cache_mode"), cache_mode_default)
         self.recurrent_state_fp32 = unwrap(kwargs.get("recurrent_state_fp32"), False)
-        xlogger.info(f"Recurrent state storage: {'fp32' if self.recurrent_state_fp32 else 'fp16'}")
+        logger.info(f"Recurrent state storage: {'fp32' if self.recurrent_state_fp32 else 'fp16'}")
         self.sparse_kv_sysmem_layers = unwrap(kwargs.get("sparse_kv_sysmem_layers"), 0)
         if self.sparse_kv_sysmem_layers and not engine_supports_sparse_kv_sysmem():
-            xlogger.warning(
+            logger.warning(
                 "sparse_kv_sysmem_layers needs ExLlamaV3 1.7.3 or later; the installed "
                 "version keeps the whole cache in VRAM."
             )
@@ -761,37 +756,34 @@ class ExllamaV3Container:
             self.tool_format = detection.tool_format
             self.tool_format_evidence = ", ".join(detection.evidence)
             if detection.ambiguous:
-                xlogger.warning(
+                logger.warning(
                     "Could not auto-detect the tool call format: the model matches "
                     + ", ".join(detection.ambiguous)
                     + " equally. Set tool_format in the model config to choose one."
                 )
             elif self.tool_format is None:
                 if template_text and "tools" in template_text:
-                    xlogger.warning(
+                    logger.warning(
                         "No known tool call format matches this model's chat template, so "
                         "tool calls will not be parsed. Set tool_format (and the reasoning "
                         "tokens) manually in config.yml or the model's tabby_config.yml; "
                         "see the Tool Calling docs for the supported formats."
                     )
                 elif template_text:
-                    xlogger.info(
+                    logger.info(
                         "The chat template has no tool support; tool calls won't be parsed."
                     )
         elif not is_supported_format(self.tool_format):
-            xlogger.warning(f"Unrecognized tool_format in config: {self.tool_format}")
+            logger.warning(f"Unrecognized tool_format in config: {self.tool_format}")
             self.tool_format = None
         if self.tool_format:
             self.tool_format = canonical_format_name(self.tool_format)
 
         # Catch all for template lookup errors
         if self.prompt_template:
-            xlogger.info(
-                f'Using template "{self.prompt_template.name}" for chat completions.',
-                {"raw": self.prompt_template.raw_template},
-            )
+            logger.info(f'Using template "{self.prompt_template.name}" for chat completions.')
         else:
-            xlogger.warning(
+            logger.warning(
                 "Chat completions are disabled because a prompt "
                 "template wasn't provided or auto-detected."
             )
@@ -815,7 +807,7 @@ class ExllamaV3Container:
         self.template_vars_default = kwargs.get("template_vars_default") or {}
         self.template_vars_force = kwargs.get("template_vars_force") or {}
         if kwargs.get("force_enable_thinking"):
-            xlogger.warning(
+            logger.warning(
                 "force_enable_thinking is deprecated; use "
                 "template_vars_force: {enable_thinking: true} instead."
             )
@@ -826,7 +818,7 @@ class ExllamaV3Container:
 
         self.start_in_reasoning = kwargs.get("start_in_reasoning", "auto")
         if self.start_in_reasoning not in {"auto", "always", "never"}:
-            xlogger.warning(
+            logger.warning(
                 f"Invalid start_in_reasoning value '{self.start_in_reasoning}', using 'auto'."
             )
             self.start_in_reasoning = "auto"
@@ -840,7 +832,7 @@ class ExllamaV3Container:
             # Harmony isn't a tag-based tool format; selecting it as one
             # enables full Harmony parsing
             if harmony is False:
-                xlogger.warning(
+                logger.warning(
                     "tool_format: harmony has no effect when harmony is set to "
                     "false; tool calls will not be parsed."
                 )
@@ -853,9 +845,9 @@ class ExllamaV3Container:
             )
         self.harmony = bool(harmony)
         if self.harmony:
-            xlogger.info("Using the Harmony format for reasoning and tool call parsing.")
+            logger.info("Using the Harmony format for reasoning and tool call parsing.")
             if self.reasoning_explicit or (self.tool_format and self.tool_format != "harmony"):
-                xlogger.warning(
+                logger.warning(
                     "Harmony supersedes the reasoning and tool format settings "
                     "in the model config; they will be ignored."
                 )
@@ -870,7 +862,7 @@ class ExllamaV3Container:
             # Glimmer isn't a tag-based tool format; selecting it as one
             # enables full Glimmer parsing
             if glimmer is False:
-                xlogger.warning(
+                logger.warning(
                     f"tool_format: {self.tool_format} has no effect when "
                     "muse_glimmer is set to false; tool calls will not be parsed."
                 )
@@ -882,18 +874,18 @@ class ExllamaV3Container:
                 for token in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")
             )
         if glimmer and self.harmony:
-            xlogger.warning(
+            logger.warning(
                 "Both harmony and muse_glimmer are enabled; using Harmony "
                 "and ignoring muse_glimmer."
             )
             glimmer = False
         self.muse_glimmer = bool(glimmer)
         if self.muse_glimmer:
-            xlogger.info("Using the Muse Glimmer format for reasoning and tool call parsing.")
+            logger.info("Using the Muse Glimmer format for reasoning and tool call parsing.")
             if self.reasoning_explicit or (
                 self.tool_format and self.tool_format not in ("muse_glimmer", "glimmer")
             ):
-                xlogger.warning(
+                logger.warning(
                     "Muse Glimmer supersedes the reasoning and tool format "
                     "settings in the model config; they will be ignored."
                 )
@@ -905,7 +897,7 @@ class ExllamaV3Container:
             # Inkling isn't a tag-based tool format; selecting it as one
             # enables full Inkling parsing
             if inkling is False:
-                xlogger.warning(
+                logger.warning(
                     f"tool_format: {self.tool_format} has no effect when "
                     "inkling is set to false; tool calls will not be parsed."
                 )
@@ -922,18 +914,18 @@ class ExllamaV3Container:
                 )
             )
         if inkling and (self.harmony or self.muse_glimmer):
-            xlogger.warning(
+            logger.warning(
                 "inkling is enabled along with another message format; using "
                 f"{'Harmony' if self.harmony else 'Muse Glimmer'} and ignoring inkling."
             )
             inkling = False
         self.inkling = bool(inkling)
         if self.inkling:
-            xlogger.info("Using the Inkling 2 format for reasoning and tool call parsing.")
+            logger.info("Using the Inkling 2 format for reasoning and tool call parsing.")
             if self.reasoning_explicit or (
                 self.tool_format and self.tool_format not in ("inkling", "inkling2")
             ):
-                xlogger.warning(
+                logger.warning(
                     "Inkling supersedes the reasoning and tool format settings "
                     "in the model config; they will be ignored."
                 )
@@ -979,7 +971,7 @@ class ExllamaV3Container:
             else:
                 parts.append("no reasoning parsing")
             summary = ", ".join(parts)
-        xlogger.info(f"Response parsing: {summary}")
+        logger.info(f"Response parsing: {summary}")
 
         return self
 
@@ -1006,7 +998,7 @@ class ExllamaV3Container:
         if (layers or split) and unwrap(kwargs.get("tensor_parallel"), False):
             raise ValueError("The draft CPU MoE options are not supported with tensor parallelism.")
         if (layers or split) and self.draft_model.caps.get("load_with_target"):
-            xlogger.warning(
+            logger.warning(
                 "The draft CPU MoE options are ignored for this draft model, which "
                 "loads alongside its target model."
             )
@@ -1027,9 +1019,9 @@ class ExllamaV3Container:
                 params.moe_cpu_threads = threads
 
         if layers:
-            xlogger.info(f"Running {layers} MoE layers of the draft model on the CPU.")
+            logger.info(f"Running {layers} MoE layers of the draft model on the CPU.")
         elif split:
-            xlogger.info(
+            logger.info(
                 f"Running {split} routed experts per MoE layer of the draft model on the CPU."
             )
 
@@ -1054,7 +1046,7 @@ class ExllamaV3Container:
         cache_remainder = cache_size % 256
         if cache_remainder != 0:
             rounded_cache_size = int(256 * ((cache_size - cache_remainder) / 256 + 1))
-            xlogger.warning(
+            logger.warning(
                 f"The given cache size ({cache_size}) is "
                 "not a multiple of 256.\n"
                 "Overriding cache_size with an overestimated value of "
@@ -1069,7 +1061,7 @@ class ExllamaV3Container:
         chunk_size = max(256, user_chunk_size)
         rounded_chunk_size = (chunk_size + 255) // 256 * 256
         if chunk_size != rounded_chunk_size:
-            xlogger.warning(
+            logger.warning(
                 f"The given chunk size ({chunk_size}) is "
                 "not a multiple of 256.\n"
                 "Overriding chunk_size with an overestimated value of "
@@ -1092,7 +1084,7 @@ class ExllamaV3Container:
 
         shared_chunk_size = self.adjust_chunk_size(user_shared_chunk_size)
         if shared_chunk_size > self.chunk_size:
-            xlogger.warning(
+            logger.warning(
                 f"shared_chunk_size ({shared_chunk_size}) is larger than "
                 f"chunk_size ({self.chunk_size}); using {self.chunk_size}."
             )
@@ -1186,9 +1178,9 @@ class ExllamaV3Container:
     def log_sparse_kv_sysmem(self):
         offloaded = getattr(self.cache, "sysmem_num_layers", 0) or 0
         if offloaded:
-            xlogger.info(f"Sparse attention cache: {offloaded} layers in system RAM")
+            logger.info(f"Sparse attention cache: {offloaded} layers in system RAM")
         elif self.sparse_kv_sysmem_layers > 0:
-            xlogger.warning(
+            logger.warning(
                 "sparse_kv_sysmem_layers is set, but this model has no sparse attention "
                 "(QSA or DSA) cache layers to offload."
             )
@@ -1236,7 +1228,7 @@ class ExllamaV3Container:
 
         # Immediately abort all jobs if asked (and say so only if there are any)
         if skip_wait and self.active_job_ids:
-            xlogger.warning(
+            logger.warning(
                 "Immediately terminating all jobs. Clients will have their requests cancelled.\n"
             )
 
@@ -1251,7 +1243,7 @@ class ExllamaV3Container:
     async def load_loras(self, lora_directory: pathlib.Path, **kwargs) -> Dict[str, List[str]]:
         """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
 
-        xlogger.error("LoRA loading is not hooked up to the ExLlamaV3 backend yet.")
+        logger.error("LoRA loading is not hooked up to the ExLlamaV3 backend yet.")
         return {
             "success": [],
             "failure": [lora.get("name", "unknown") for lora in kwargs.get("loras", [])],
@@ -1301,7 +1293,7 @@ class ExllamaV3Container:
 
             # Cleanup and update model load state
             self.loaded = True
-            xlogger.info(f"Model loaded in {time.perf_counter() - load_start:.1f} s")
+            logger.info(f"Model loaded in {time.perf_counter() - load_start:.1f} s")
         finally:
             self.load_lock.release()
 
@@ -1367,17 +1359,17 @@ class ExllamaV3Container:
         try:
             failures = await task
         except Exception as exc:
-            xlogger.warning(f"Warmup failed and was skipped: {exc}")
+            logger.warning(f"Warmup failed and was skipped: {exc}")
             return
 
         elapsed = time.perf_counter() - started
         if failures:
-            xlogger.warning(
+            logger.warning(
                 f"Warmup finished in {elapsed:.1f} s with {len(failures)} failed pass(es): "
                 + ", ".join(failures)
             )
         else:
-            xlogger.info(f"Warmup finished in {elapsed:.1f} s")
+            logger.info(f"Warmup finished in {elapsed:.1f} s")
 
     @torch.inference_mode()
     def load_model_sync(self, progress_callback=None):
@@ -1403,7 +1395,7 @@ class ExllamaV3Container:
                 if value:
                     yield value
         elif self.use_draft_model:
-            xlogger.info(
+            logger.info(
                 f"Draft model {self.draft_model_dir} loads with its target model, "
                 "skipping its standalone load"
             )
@@ -1419,7 +1411,7 @@ class ExllamaV3Container:
         else:
             split_mode = "autosplit"
 
-        xlogger.info(f"Loading model {self.model_dir} ({split_mode})")
+        logger.info(f"Loading model {self.model_dir} ({split_mode})")
 
         # The draft model is handed to the main load so the autosplit budgets
         # for what the drafter reads off the target (DFlash taps hidden states
@@ -1521,7 +1513,7 @@ class ExllamaV3Container:
             # interval up to a multiple of chunk_size)
             generator = self.generator.generator
             if checkpoint_kwargs and generator.recurrent_cache is not None:
-                xlogger.info(
+                logger.info(
                     "Using recurrent checkpoint intervals: "
                     f"{generator.recurrent_checkpoint_interval} tokens (generation), "
                     f"{generator.recurrent_checkpoint_interval_pp} tokens (prompt ingestion)."
@@ -1532,7 +1524,7 @@ class ExllamaV3Container:
             disk_cache = getattr(generator, "disk_page_cache", None)
             if disk_cache is not None:
                 stats = generator.get_cache_stats()
-                xlogger.info(
+                logger.info(
                     f"Disk cache: {disk_cache.dir} holds {stats['disk_pages']:,} pages "
                     f"({stats['disk_cached_tokens']:,} reusable tokens) and "
                     f"{stats['disk_states']:,} recurrent checkpoints, "
@@ -1559,7 +1551,7 @@ class ExllamaV3Container:
 
         # Nothing to do for LoRA-only unloads until LoRAs are hooked up
         if loras_only:
-            xlogger.error("LoRA unloading is not hooked up to the ExLlamaV3 backend yet.")
+            logger.error("LoRA unloading is not hooked up to the ExLlamaV3 backend yet.")
             return
 
         # Used when shutting down the server
@@ -1601,7 +1593,7 @@ class ExllamaV3Container:
             gc.collect()
             torch.cuda.empty_cache()
 
-            xlogger.info("Model unloaded.")
+            logger.info("Model unloaded.")
         finally:
             if not do_shutdown:
                 self.load_lock.release()
@@ -2013,12 +2005,7 @@ class ExllamaV3Container:
             name in ("min_p", "top_k", "top_p") for name, _ in builder.settings
         )
         settings_text = format_settings(list(builder.settings), params)
-        log_request_start(
-            label,
-            context_len,
-            settings_text,
-            {"request_id": request_id, "prompt_tokens": context_len},
-        )
+        log_request_start(label, context_len, settings_text)
 
         eos_tokens = self.hf_model.eos_tokens() or [self.tokenizer.eos_token_id]
         stop_tokens = {*eos_tokens, *self.config.eos_token_id_list}
@@ -2173,9 +2160,8 @@ class ExllamaV3Container:
             self.active_job_ids.pop(request_id, None)
 
         elapsed = time.time() - started_at
-        xlogger.info(
-            f"{label}: {len(options)} options, {generated_tokens} tokens in {elapsed:.2f} s",
-            {"request_id": request_id, "options": len(options)},
+        logger.info(
+            f"{label}: {len(options)} options, {generated_tokens} tokens in {elapsed:.2f} s"
         )
 
         return {
@@ -2250,7 +2236,7 @@ class ExllamaV3Container:
                 )
             except AssertionError as ex:
                 # Recurrent models limit the length of a banned string
-                xlogger.warning(f"Could not switch banned strings: {ex}")
+                logger.warning(f"Could not switch banned strings: {ex}")
 
         phases.reasoning = reasoning
         return True
@@ -2345,16 +2331,7 @@ class ExllamaV3Container:
         elif eos_reason == "loop_detected":
             # vLLM's finish_reason for its repetition detector
             finish_reason = "repetition"
-            xlogger.warning(
-                f"{label}: generation stopped because a token loop was detected",
-                {
-                    "request_id": request_id,
-                    "eos_reason": eos_reason,
-                    "prompt_tokens": result.get("prompt_tokens"),
-                    "gen_tokens": result.get("new_tokens"),
-                    "result": result,
-                },
-            )
+            logger.warning(f"{label}: generation stopped because a token loop was detected")
         else:
             finish_reason = "stop"
             # Grab stop string if stop was the reason
@@ -2495,25 +2472,20 @@ class ExllamaV3Container:
             # lands here; one recreation serves them all
             pending = getattr(self, "recreate_task", None)
             if pending is not None and not pending.done():
-                xlogger.debug(
-                    "Generator latched; a recreation is already in progress.",
-                    {"exception": str(ex)},
-                )
+                logger.debug("Generator latched; a recreation is already in progress.")
             else:
-                xlogger.error(
+                logger.error(
                     "FATAL ERROR with generation. "
                     "Attempting to recreate the generator. "
-                    "If this fails, please restart the server.\n",
-                    {"exception": str(ex)},
+                    "If this fails, please restart the server.\n"
                 )
                 self.recreate_task = asyncio.ensure_future(self.create_generator())
 
             await HealthManager.add_unhealthy_event(ex)
         else:
-            xlogger.warning(
+            logger.warning(
                 "Generation failed; error was contained to this request and the "
-                "generator is still healthy.",
-                {"exception": str(ex)},
+                "generator is still healthy."
             )
             if not job.cancelled:
                 await job.cancel()
@@ -2538,10 +2510,7 @@ class ExllamaV3Container:
         chunk_tokens: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
         label = label or f"request {request_id}"
 
-        xlogger.debug(
-            f"Starting generation, ID: {request_id}",
-            {"request_id": request_id, "params": params.model_dump(mode="json")},
-        )
+        logger.debug(f"Starting generation, ID: {request_id}")
 
         # Build the sampler stack. Greedy if temperature is 0
         sampler_builder = ExllamaV3SamplerBuilder.from_params(
@@ -2690,7 +2659,7 @@ class ExllamaV3Container:
             )
             if conflicts:
                 shown = ", ".join(repr(s) for s in dict.fromkeys(conflicts))
-                xlogger.warning(
+                logger.warning(
                     f"{label}: a stop string or banned string contains the end-of-reasoning "
                     f"tag {self.reasoning_end_token!r} ({shown}). The switch from reasoning "
                     "settings to content settings, including any grammar, relies on seeing "
@@ -2725,16 +2694,10 @@ class ExllamaV3Container:
             settings.append(("loop_detect_error", True))
 
         settings_text = format_settings(settings, params)
-        log_extra = {
-            "request_id": request_id,
-            "prompt_tokens": context_len,
-            "settings": {name: str(value) for name, value in settings},
-        }
         if reasoning_params is not None:
             reasoning_text = _describe_reasoning_settings(reasoning_params)
             settings_text += f" · while reasoning: {reasoning_text}"
-            log_extra["reasoning_settings"] = reasoning_text
-        log_request_start(label, context_len, settings_text, log_extra)
+        log_request_start(label, context_len, settings_text)
 
         in_reasoning = phases is not None and phases.reasoning
 
@@ -2909,7 +2872,7 @@ class ExllamaV3Container:
                     yield generation
 
                 if result.get("eos"):
-                    xlogger.debug("EOS result received from generator", result)
+                    logger.debug("EOS result received from generator")
                     finish_chunk = self.handle_finish_chunk(
                         result, request_id, full_response, label
                     )
@@ -2941,7 +2904,7 @@ class ExllamaV3Container:
                 # and nothing is sent
                 if job_status.cancel_requested or stopped_at_output:
                     if job_status.cancel_requested:
-                        xlogger.warning(f"{label}: cancelled from the status page")
+                        logger.warning(f"{label}: cancelled from the status page")
                     finish_chunk = self.handle_finish_chunk(
                         {
                             "eos_reason": (

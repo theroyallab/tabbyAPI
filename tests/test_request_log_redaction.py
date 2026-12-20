@@ -1,5 +1,4 @@
-"""log_requests prints headers and bodies without credentials, in the console
-log and in what it sends to Seq."""
+"""log_requests prints headers and bodies without credentials in the console log."""
 
 import asyncio
 from types import SimpleNamespace
@@ -23,9 +22,9 @@ def logged(monkeypatch, request):
     seen = []
     monkeypatch.setattr(networking, "request_tag", lambda r: "#1")
     monkeypatch.setattr(
-        networking.xlogger,
+        networking.logger,
         "info",
-        lambda message, extra=None, details="": seen.extend([details, repr(extra)]),
+        lambda message, *a, **k: seen.append(message),
     )
     asyncio.run(networking.log_request(request))
     return "\n".join(seen)
@@ -46,7 +45,7 @@ def test_credentials_are_redacted(monkeypatch):
         ),
     )
     assert "secret" not in out
-    assert out.count("[REDACTED]") == 10
+    assert out.count("[REDACTED]") == 5
     # Non-credential headers and fields stay readable
     assert "curl/8" in out and "127.0.0.1:5000" in out and "org/model" in out
 

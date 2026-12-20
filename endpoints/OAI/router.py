@@ -20,7 +20,7 @@ from common.networking import (
     run_with_request_disconnect,
 )
 from common.tabby_config import config
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.completion import (
     CompletionRequest,
     CompletionResponse,
@@ -86,8 +86,7 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
     If stream = true, this returns an SSE stream.
     """
 
-    raw_json = await request.json()
-    xlogger.debug("[ENDPOINT] /v1/completions", {"raw": raw_json})
+    logger.debug("[ENDPOINT] /v1/completions")
 
     async with load_lock:
         if data.model:
@@ -165,8 +164,7 @@ async def chat_completion_request(
     If stream = true, this returns an SSE stream.
     """
 
-    raw_json = await request.json()
-    xlogger.debug("[ENDPOINT] /v1/chat/completions", {"raw": raw_json})
+    logger.debug("[ENDPOINT] /v1/chat/completions")
 
     async with load_lock:
         if data.model:
@@ -255,7 +253,7 @@ async def decisions_request(request: Request, data: DecisionRequest) -> Decision
     shared input with a probability for every option. No text is generated.
     """
 
-    xlogger.debug("[ENDPOINT] /v1/decisions", {"raw": await request.json()})
+    logger.debug("[ENDPOINT] /v1/decisions")
     return await _answer_decisions(
         request,
         data.model,
@@ -271,7 +269,7 @@ async def systemone_request(request: Request, data: SystemOneRequest) -> SystemO
     state, as llama.cpp and vLLM serve it.
     """
 
-    xlogger.debug("[ENDPOINT] /v1/systemone", {"raw": await request.json()})
+    logger.debug("[ENDPOINT] /v1/systemone")
     return await _answer_decisions(
         request,
         data.model,

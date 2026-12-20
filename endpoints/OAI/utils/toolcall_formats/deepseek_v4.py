@@ -1,6 +1,6 @@
 import re
 import json
-from common.logger import xlogger
+from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
 
@@ -70,8 +70,5 @@ def parse_toolcalls(text: str, log_name: str = "deepseek_v4") -> list[ToolCall]:
         args_json = json.dumps(args, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
 
-    xlogger.debug(
-        f"{log_name}: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
+    logger.debug(f"{log_name}: Parsed {len(results)} tool calls")
     return results

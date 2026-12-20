@@ -8,7 +8,7 @@ from typing import Any
 import aiofiles
 from fastapi import Request
 
-from common.logger import xlogger
+from loguru import logger
 from common.networking import request_tag
 from common.tabby_config import config
 
@@ -90,14 +90,10 @@ async def write_chat_completion_request_log(request: Request, body: dict) -> Pat
             await debug_file.write(json.dumps(payload, indent=2, ensure_ascii=False))
             await debug_file.write("\n")
     except Exception as exc:
-        xlogger.error(
-            "Failed to write chat completion request debug log",
-            str(exc),
-            details=f"\n{exc}",
-        )
+        logger.error(f"Failed to write chat completion request debug log \n{exc}")
         return None
 
-    xlogger.info(f"{request_tag(request)}: wrote request debug log {log_path}")
+    logger.info(f"{request_tag(request)}: wrote request debug log {log_path}")
     return log_path
 
 
@@ -120,11 +116,7 @@ async def write_chat_completion_prompt_log(request: Request, prompt: str):
         async with aiofiles.open(prompt_path, "w", encoding="utf8") as prompt_file:
             await prompt_file.write(prompt)
     except Exception as exc:
-        xlogger.error(
-            "Failed to write chat completion prompt debug log",
-            str(exc),
-            details=f"\n{exc}",
-        )
+        logger.error(f"Failed to write chat completion prompt debug log \n{exc}")
 
 
 async def log_chat_completion_request(request: Request):
