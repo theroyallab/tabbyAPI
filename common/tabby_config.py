@@ -185,7 +185,8 @@ class TabbyConfig(TabbyConfigModel):
             new_cfg = TabbyConfigModel.model_validate(cfg)
 
             try:
-                config_path.rename(f"{config_path}.bak")
+                # Unlike rename, replace also overwrites an old backup on Windows
+                config_path.replace(f"{config_path}.bak")
                 generate_config_file(model=new_cfg, filename=config_path)
                 logger.info(
                     "Auto-migration successful. "
