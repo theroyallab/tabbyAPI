@@ -147,7 +147,10 @@ def _is_loaded_model(model_name: str) -> bool:
     if loaded_model_dir.name == model_name:
         return True
 
-    if config.model.served_model_name and model_name == config.model.served_model_name:
+    served_name = getattr(model.container, "served_model_name", None)
+    if isinstance(served_name, str):
+        served_name = served_name.strip()
+    if served_name and model_name == served_name:
         return True
 
     requested_path = pathlib.Path(config.model.model_dir) / model_name

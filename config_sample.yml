@@ -129,8 +129,10 @@ model:
   model_name:
 
   # Name to report for the loaded model instead of its folder name (default: None).
-  # Used in the model field of completion responses, in /v1/model and in the
-  # non-admin /v1/models entry. Requests naming it count as the loaded model.
+  # Used in the model field of completion and decision responses, in /v1/model,
+  # in the non-admin /v1/models entry, and in /metrics. Requests naming it count
+  # as the loaded model. Can also be set per model in tabby_config.yml or via
+  # /v1/model/load (add to use_as_default to carry across API loads).
   # Similar to --served-model-name in vLLM/SGLang or --alias in llama.cpp.
   served_model_name:
 

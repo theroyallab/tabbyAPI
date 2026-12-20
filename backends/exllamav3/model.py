@@ -294,6 +294,7 @@ class ExllamaV3Container:
     vision_model: Optional[Model] = None
 
     # Class-specific vars
+    served_model_name: Optional[str] = None
     gpu_split: Optional[List[float]] = None
     gpu_split_auto: bool = True
     draft_gpu_split: Optional[List[float]] = None
@@ -358,6 +359,8 @@ class ExllamaV3Container:
 
         self.model_dir = model_directory
         self.hf_model = hf_model
+        served = kwargs.get("served_model_name")
+        self.served_model_name = served.strip() or None if isinstance(served, str) else None
         # Optional RYS layer map (list of layer indices or a string spec such
         # as "0..6,4..6"); must be set when the config is created so the model
         # is built with the mapped layer order
@@ -1207,7 +1210,7 @@ class ExllamaV3Container:
             model_params.prompt_template_content = self.prompt_template.raw_template
 
         model_card = ModelCard(
-            id=self.model_dir.name,
+            id=self.served_model_name or self.model_dir.name,
             parameters=model_params,
             meta=read_model_meta(self.model_dir, n_ctx=self.max_seq_len, include_size=True),
             max_model_len=self.max_seq_len,

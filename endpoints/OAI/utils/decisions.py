@@ -603,6 +603,16 @@ def input_text(value) -> str:
     )
 
 
+def _served_model_name() -> str:
+    getter = getattr(model, "get_served_model_name", None)
+    if getter is not None:
+        return getter()
+    served = getattr(model.container, "served_model_name", None)
+    if isinstance(served, str):
+        served = served.strip()
+    return served or model.container.model_dir.name
+
+
 async def generate_decisions(
     data: DecisionRequest, request, disconnect_handler
 ) -> DecisionResponse:
@@ -614,7 +624,7 @@ async def generate_decisions(
     input_tokens = sum(read.input_tokens for read in reads)
     output_tokens = sum(read.output_tokens for read in reads)
     return DecisionResponse(
-        model=model.container.model_dir.name,
+        model=_served_model_name(),
         answers=[
             make_answer(question, read.probs, read.label_mass)
             for question, read in zip(data.questions, reads, strict=True)
@@ -661,7 +671,7 @@ async def generate_systemone(
         instructions=data.instructions,
     )
     return SystemOneResponse(
-        model=model.container.model_dir.name,
+        model=_served_model_name(),
         answers={
             q.id: q.type.answer(q, read.probs, read.label_mass)
             for q, read in zip(questions, reads, strict=True)

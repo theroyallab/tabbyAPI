@@ -202,6 +202,13 @@ class ModelConfig(BaseConfigModel):
     between initial and API loads
     """
 
+    @field_validator("served_model_name", mode="before")
+    @classmethod
+    def _strip_served_model_name(cls, value):
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
     # TODO: convert this to a pathlib.path?
     model_dir: str = Field(
         "models",
@@ -249,8 +256,10 @@ class ModelConfig(BaseConfigModel):
         None,
         description=(
             "Name to report for the loaded model instead of its folder name (default: None).\n"
-            "Used in the model field of completion responses, in /v1/model and in the\n"
-            "non-admin /v1/models entry. Requests naming it count as the loaded model.\n"
+            "Used in the model field of completion and decision responses, in /v1/model,\n"
+            "in the non-admin /v1/models entry, and in /metrics. Requests naming it count\n"
+            "as the loaded model. Can also be set per model in tabby_config.yml or via\n"
+            "/v1/model/load (add to use_as_default to carry across API loads).\n"
             "Similar to --served-model-name in vLLM/SGLang or --alias in llama.cpp."
         ),
     )

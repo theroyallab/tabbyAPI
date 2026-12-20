@@ -1,7 +1,7 @@
 """Contains model card types."""
 
 import difflib
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
@@ -148,6 +148,17 @@ class ModelLoadRequest(_WarnOnUnknownFields):
 
     # Required
     model_name: str
+    served_model_name: Optional[str] = Field(
+        default=None,
+        description="Name to report for the loaded model instead of its folder name",
+    )
+
+    @field_validator("served_model_name", mode="before")
+    @classmethod
+    def _strip_served_model_name(cls, value):
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
 
     # Config arguments
     backend: Optional[str] = Field(

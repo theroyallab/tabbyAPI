@@ -166,8 +166,12 @@ async def get_current_model_list(model_type: str = "model"):
         meta = read_model_meta(model_path, n_ctx=n_ctx, include_size=True)
         root = pathlib.Path(model_root).resolve()
         model_id = relative_model_id(model_path.resolve(), root)
-        if model_type == "model" and config.model.served_model_name:
-            model_id = config.model.served_model_name
+        if model_type == "model":
+            served = getattr(model.container, "served_model_name", None)
+            if isinstance(served, str):
+                served = served.strip()
+            if served:
+                model_id = served
 
         current_models.append(ModelCard(id=model_id, meta=meta, max_model_len=n_ctx))
 
@@ -352,6 +356,7 @@ LOAD_OPTION_GROUPS = [
         ],
     ),
     ("Sampling and warmup", "model", ["sampling", "use_generation_config", "warmup"]),
+    ("Serving", "model", ["served_model_name"]),
     (
         "Draft model",
         "draft_model",

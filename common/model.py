@@ -37,15 +37,19 @@ embeddings_container = None
 
 def get_served_model_name(model_dir: Optional[pathlib.Path] = None) -> Optional[str]:
     """
-    Name clients see for the main model: model.served_model_name if set,
-    otherwise the model directory's basename.
+    Name clients see for the loaded main model: the container's
+    served_model_name if set, otherwise the model directory's basename.
+    Returns None when no model is loaded and no model_dir was given.
     """
 
-    if config.model.served_model_name:
-        return config.model.served_model_name
-
-    if model_dir is None and container:
-        model_dir = container.model_dir
+    if container is not None:
+        served = getattr(container, "served_model_name", None)
+        if isinstance(served, str):
+            served = served.strip()
+        if served:
+            return served
+        if model_dir is None:
+            model_dir = container.model_dir
 
     return model_dir.name if model_dir else None
 
