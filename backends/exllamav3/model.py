@@ -1662,6 +1662,49 @@ class ExllamaV3Container:
             cache.popitem(last=False)
         return ids
 
+    async def encode_prompt_async(
+        self,
+        text: str,
+        add_bos: bool,
+        encode_special_tokens: bool = True,
+        embeddings: Optional[list] = None,
+    ) -> torch.Tensor:
+        """
+        Async counterpart to encode_prompt(). Cache hits and short prompts run
+        inline; cache misses for long text prompts run on a worker thread so
+        Rust tokenization (which releases the GIL) does not stall the event loop.
+        """
+
+        if embeddings or len(text) < ENCODE_THREAD_THRESHOLD_CHARS:
+            return self.encode_prompt(
+                text,
+                add_bos=add_bos,
+                encode_special_tokens=encode_special_tokens,
+                embeddings=embeddings,
+            )
+
+        cache = getattr(self, "encode_cache", None)
+        if cache is None:
+            cache = self.encode_cache = OrderedDict()
+
+        key = (text, bool(add_bos), bool(encode_special_tokens))
+        ids = cache.get(key)
+        if ids is not None:
+            cache.move_to_end(key)
+            return ids
+
+        ids = await asyncio.to_thread(
+            self.tokenizer.encode,
+            text,
+            add_bos=add_bos,
+            encode_special_tokens=encode_special_tokens,
+            embeddings=[],
+        )
+        cache[key] = ids
+        while len(cache) > ENCODE_CACHE_ENTRIES:
+            cache.popitem(last=False)
+        return ids
+
     def encode_tokens(self, text: str, **kwargs) -> List[int]:
         """
         Encodes a string of text into a list of token IDs.
@@ -1743,6 +1786,31 @@ class ExllamaV3Container:
             add_bos=add_bos_token and self.bos_token_id is not None,
             embeddings=mm_embeddings.content if mm_embeddings else [],
         ).numel()
+        if context_len == 0:
+            raise EmptyPromptError(
+                "The prompt is empty, and this model doesn't start with a BOS token, "
+                "so there is nothing to generate from."
+            )
+        validate_context_requirements(
+            context_len,
+            self.max_seq_len,
+            self.cache.max_num_tokens,
+            self.generator.generator.max_draft_tokens,
+        )
+
+    async def validate_context_length_async(
+        self,
+        prompt: str,
+        params: BaseSamplerRequest,
+        mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
+    ):
+        add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
+        ids = await self.encode_prompt_async(
+            prompt,
+            add_bos=add_bos_token and self.bos_token_id is not None,
+            embeddings=mm_embeddings.content if mm_embeddings else [],
+        )
+        context_len = ids.numel()
         if context_len == 0:
             raise EmptyPromptError(
                 "The prompt is empty, and this model doesn't start with a BOS token, "
@@ -1980,7 +2048,7 @@ class ExllamaV3Container:
             raise RuntimeError("Model is being unloaded. Cannot process new generation requests.")
 
         add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
-        input_ids = self.encode_prompt(
+        input_ids = await self.encode_prompt_async(
             prompt,
             add_bos=add_bos_token and self.bos_token_id is not None,
             encode_special_tokens=True,
@@ -2538,7 +2606,7 @@ class ExllamaV3Container:
         # ) and gen_settings.token_repetition_range == -1
 
         prompts = [prompt]
-        stop_conditions = params.stop
+        stop_conditions = list(params.stop)
         add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
         add_bos_token = add_bos_token and self.bos_token_id is not None
         grammar_handler = ExLlamaV3Grammar()
@@ -2556,13 +2624,13 @@ class ExllamaV3Container:
         stop_conditions = list(set(stop_conditions))
 
         input_ids = [
-            self.encode_prompt(
-                prompt,
+            await self.encode_prompt_async(
+                p,
                 add_bos=add_bos_token,
                 encode_special_tokens=True,
                 embeddings=mm_embeddings_content,
             )
-            for prompt in prompts
+            for p in prompts
         ]
 
         # The first index will always be the positive prompt

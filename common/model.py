@@ -472,3 +472,28 @@ def check_context_length(
     except EmptyPromptError as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message
         raise HTTPException(400, error_message) from exc
+
+
+async def check_context_length_async(
+    prompts: str | list[str],
+    params: BaseSamplerRequest,
+    mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
+):
+    """Async counterpart to check_context_length(), offloading long prompt encoding."""
+
+    if isinstance(prompts, str):
+        prompts = [prompts]
+
+    validate_async = getattr(container, "validate_context_length_async", None)
+    try:
+        for prompt in prompts:
+            if validate_async is not None:
+                await validate_async(prompt, params, mm_embeddings)
+            else:
+                container.validate_context_length(prompt, params, mm_embeddings)
+    except ContextLengthExceededError as exc:
+        error_message = handle_request_error(str(exc), exc_info=False).error.message
+        raise ContextLengthHTTPException(error_message) from exc
+    except EmptyPromptError as exc:
+        error_message = handle_request_error(str(exc), exc_info=False).error.message
+        raise HTTPException(400, error_message) from exc

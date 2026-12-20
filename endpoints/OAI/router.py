@@ -108,7 +108,7 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
     try:
         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} completions")
         await disconnect_handler.poll()
-        model.check_context_length(prompt, data)
+        await model.check_context_length_async(prompt, data)
 
         if data.stream and not config.developer.disable_request_streaming:
             return EventSourceResponse(
@@ -139,7 +139,7 @@ async def continuations_request(
     """
 
     await check_model_container()
-    model.check_context_length(data.prompt, data)
+    await model.check_context_length_async(data.prompt, data)
 
     try:
         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} continuations")
@@ -195,7 +195,7 @@ async def chat_completion_request(
         await disconnect_handler.poll()
 
         if data.stream and not config.developer.disable_request_streaming:
-            model.check_context_length(prompt, data, mm_embeddings)
+            await model.check_context_length_async(prompt, data, mm_embeddings)
             return EventSourceResponse(
                 stream_generate_chat_completion(
                     prompt, mm_embeddings, data, request, model_path, disconnect_handler
