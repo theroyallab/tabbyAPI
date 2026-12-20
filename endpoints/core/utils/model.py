@@ -165,11 +165,11 @@ async def get_current_model_list(model_type: str = "model"):
     if model_path:
         meta = read_model_meta(model_path, n_ctx=n_ctx, include_size=True)
         root = pathlib.Path(model_root).resolve()
-        current_models.append(
-            ModelCard(
-                id=relative_model_id(model_path.resolve(), root), meta=meta, max_model_len=n_ctx
-            )
-        )
+        model_id = relative_model_id(model_path.resolve(), root)
+        if model_type == "model" and config.model.served_model_name:
+            model_id = config.model.served_model_name
+
+        current_models.append(ModelCard(id=model_id, meta=meta, max_model_len=n_ctx))
 
     return ModelList(data=current_models)
 
@@ -178,6 +178,7 @@ def get_current_model():
     """Gets the current model with all parameters."""
 
     model_card = model.container.model_info()
+    model_card.id = model.get_served_model_name(model.container.model_dir)
 
     return model_card
 

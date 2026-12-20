@@ -299,7 +299,7 @@ async def stream_generate_completion(
     gen_queue = asyncio.Queue()
     gen_tasks: List[asyncio.Task] = []
     return_usage = data.stream_options and data.stream_options.include_usage
-    model_name = model_path.name
+    model_name = model.get_served_model_name(model_path)
 
     try:
         logger.debug(f"{request_tag(request)} completion (stream) payload, ID {request.state.id}")
@@ -487,7 +487,9 @@ async def generate_completion(
             if isinstance(r, Exception):
                 raise r
             generations.append(r)
-        response = _compose_response(request.state.id, generations, model_path.name, return_usage)
+        response = _compose_response(
+            request.state.id, generations, model.get_served_model_name(model_path), return_usage
+        )
 
         logger.debug(f"{request_tag(request)} completion finished")
         return response
