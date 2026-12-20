@@ -42,3 +42,28 @@ def test_existing_backup_is_replaced(tmp_path):
     assert cfg["network"]["port"] == 5001
     assert backup_path.read_text(encoding="utf8") == LEGACY_CONFIG
     assert_migrated(config_path)
+
+
+def test_failed_backup_does_not_delete_current_config(tmp_path, monkeypatch):
+    """If moving config.yml to config.yml.bak fails (e.g. PermissionError on a
+    locked backup), the rollback must not unlink config.yml or overwrite it with
+    the stale backup."""
+
+    import pathlib
+
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(LEGACY_CONFIG, encoding="utf8")
+    backup_path = tmp_path / "config.yml.bak"
+    stale_backup = "network:\n  port: 1111\n"
+    backup_path.write_text(stale_backup, encoding="utf8")
+
+    def fail_replace(self, target):
+        raise PermissionError("backup file is locked")
+
+    monkeypatch.setattr(pathlib.Path, "replace", fail_replace)
+
+    cfg = TabbyConfig()._from_file(config_path)
+
+    assert cfg == {}
+    assert config_path.read_text(encoding="utf8") == LEGACY_CONFIG
+    assert backup_path.read_text(encoding="utf8") == stale_backup

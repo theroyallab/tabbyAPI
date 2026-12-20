@@ -184,9 +184,12 @@ class TabbyConfig(TabbyConfigModel):
             # Create a temporary base config model
             new_cfg = TabbyConfigModel.model_validate(cfg)
 
+            backup_path = pathlib.Path(f"{config_path}.bak")
+            backed_up = False
             try:
                 # Unlike rename, replace also overwrites an old backup on Windows
-                config_path.replace(f"{config_path}.bak")
+                config_path.replace(backup_path)
+                backed_up = True
                 generate_config_file(model=new_cfg, filename=config_path)
                 logger.info(
                     "Auto-migration successful. "
@@ -201,9 +204,10 @@ class TabbyConfig(TabbyConfigModel):
                     'config by copying "config_sample.yml" to "config.yml".'
                 )
 
-                # Restore the old config
-                config_path.unlink(missing_ok=True)
-                pathlib.Path(f"{config_path}.bak").rename(config_path)
+                # Restore the old config only if the original was actually moved
+                if backed_up:
+                    config_path.unlink(missing_ok=True)
+                    backup_path.replace(config_path)
 
                 # Don't use the partially loaded config
                 logger.warning("Starting with no config loaded.")
