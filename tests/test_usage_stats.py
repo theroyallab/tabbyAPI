@@ -6,6 +6,7 @@ from endpoints.OAI.types.common import (
     UsageStats,
 )
 from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_usage_stats
+from endpoints.OAI.utils.completion import _compose_response
 
 
 def generation(**overrides):
@@ -126,6 +127,75 @@ class AggregateUsageStatsTests(unittest.TestCase):
         aggregated = aggregate_usage_stats([stats, get_usage_stats(chunk)])
 
         self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 0)
+
+    def test_two_prompts_count_each_prompt_once(self):
+        stats = [
+            get_usage_stats(generation()),
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0, gen_tokens=20)),
+        ]
+
+        aggregated = aggregate_usage_stats(stats, [0, 1])
+
+        self.assertEqual(aggregated.prompt_tokens, 1400)
+        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
+        self.assertEqual(aggregated.completion_tokens, 70)
+        self.assertEqual(aggregated.total_tokens, 1470)
+        self.assertAlmostEqual(aggregated.prompt_time, 0.12)
+        self.assertAlmostEqual(aggregated.prompt_tokens_per_sec, 1400 / 0.12)
+
+    def test_two_prompts_with_n_2_count_each_prompt_once(self):
+        stats = [
+            get_usage_stats(generation()),
+            get_usage_stats(generation(cached_tokens=0)),
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
+        ]
+
+        aggregated = aggregate_usage_stats(stats, [0, 0, 1, 1])
+
+        self.assertEqual(aggregated.prompt_tokens, 1400)
+        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
+        self.assertEqual(aggregated.completion_tokens, 200)
+        self.assertEqual(aggregated.total_tokens, 1600)
+
+    def test_groups_follow_finish_order(self):
+        stats = [
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
+            get_usage_stats(generation()),
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
+            get_usage_stats(generation()),
+        ]
+
+        aggregated = aggregate_usage_stats(stats, [1, 0, 1, 0])
+
+        self.assertEqual(aggregated.prompt_tokens, 1400)
+
+    def test_without_groups_the_first_entry_supplies_the_prompt(self):
+        stats = [
+            get_usage_stats(generation()),
+            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
+        ]
+
+        aggregated = aggregate_usage_stats(stats)
+
+        self.assertEqual(aggregated.prompt_tokens, 1000)
+        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
+
+    def test_completion_response_counts_every_batch_prompt(self):
+        response = _compose_response(
+            "req",
+            [
+                {"index": 0, "content": "a", **generation()},
+                {"index": 1, "content": "b", **generation(prompt_tokens=400, cached_tokens=0)},
+            ],
+            "model-x",
+            True,
+            1,
+        )
+
+        self.assertEqual(response.usage.prompt_tokens, 1400)
+        self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 900)
+        self.assertEqual(response.usage.total_tokens, 1500)
 
 
 class UsageStatsSerializationTests(unittest.TestCase):
