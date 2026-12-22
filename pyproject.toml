@@ -25,7 +25,7 @@ dependencies = [
     "loguru",
     "sse-starlette >= 2.2.0",
     "packaging",
-    "tokenizers >= 0.21.0",
+    "tokenizers >= 0.21.1, < 1",
     "numpy",
     "aiofiles",
     "aiohttp",
