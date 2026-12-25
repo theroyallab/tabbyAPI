@@ -291,6 +291,8 @@ def _compose_serialize_stream_usage_chunk(
     last_finish_reason: str,
     model_name: Optional[str] = None,
     timings: Optional[Timings] = None,
+    *,
+    eos_reason: Optional[str] = None,
 ) -> tuple[str, dict]:
     """
     Compose a usage chunk to send at the end of a strema
@@ -303,6 +305,8 @@ def _compose_serialize_stream_usage_chunk(
         "delta": delta,
         "finish_reason": last_finish_reason,
     }
+    if eos_reason:
+        choice["eos_reason"] = eos_reason
     choices = [choice]
     data = {
         "id": f"chatcmpl-{request_id}",
@@ -1154,6 +1158,7 @@ async def stream_generate_chat_completion(
                             finish_reason,
                             model_name,
                             timings,
+                            eos_reason=generation.get("eos_reason"),
                         )
                         yield usage_chunk
                         logger.debug(f"Sent UsageStats for request {request.state.id}")

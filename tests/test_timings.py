@@ -1,7 +1,14 @@
 import json
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+from common import model
+from endpoints.OAI.types.chat_completion import ChatCompletionRequest
 from endpoints.OAI.types.common import Timings
+from endpoints.OAI.types.completion import CompletionRequest
+from endpoints.OAI.utils import chat_completion, completion
 from endpoints.OAI.utils.chat_completion import (
     _compose_response as compose_chat_response,
 )
@@ -293,6 +300,56 @@ class StreamAttachTests(unittest.TestCase):
 
         self.assertNotIn("draft_n", data["timings"])
         self.assertNotIn("draft_n_accepted", data["timings"])
+
+
+class StreamUsageFinishTests(unittest.IsolatedAsyncioTestCase):
+    async def finish_choice(self, chat, **finish):
+        async def stream_generate(*args, **kwargs):
+            yield {"text": "Hello!", "token_ids": [1]}
+            yield generation(text="", **finish)
+
+        container = SimpleNamespace(
+            stream_generate=stream_generate,
+            harmony=False,
+            muse_glimmer=False,
+            inkling=False,
+            reasoning=False,
+            tool_format="qwen3_coder",
+            tool_calls_in_reasoning=False,
+            reasoning_budget_tokens=None,
+            reasoning_budget_message=None,
+        )
+        opts = {"stream": True, "stream_options": {"include_usage": True}}
+        request = SimpleNamespace(state=SimpleNamespace(id="test"))
+        args = (request, Path("model"), AsyncMock())
+        if chat:
+            data = ChatCompletionRequest(messages=[{"role": "user", "content": "Hi"}], **opts)
+            stream = chat_completion.stream_generate_chat_completion("Hi", None, data, *args)
+        else:
+            data = CompletionRequest(prompt="Hi", **opts)
+            stream = completion.stream_generate_completion("Hi", data, *args)
+
+        with patch.object(model, "container", container):
+            chunks = [json.loads(chunk) async for chunk in stream if chunk != "[DONE]"]
+
+        self.assertIn("usage", chunks[-1])
+        self.assertIn("timings", chunks[-1])
+        return chunks[-1]["choices"][0]
+
+    async def test_chat_usage_chunk_keeps_loop_reason(self):
+        choice = await self.finish_choice(
+            chat=True, finish_reason="repetition", eos_reason="loop_detected"
+        )
+        self.assertEqual(choice["finish_reason"], "repetition")
+        self.assertEqual(choice["eos_reason"], "loop_detected")
+
+    async def test_text_usage_chunk_keeps_stop_token(self):
+        choice = await self.finish_choice(
+            chat=False, eos_reason="stop_token", stop_str="<|im_end|>"
+        )
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(choice["eos_reason"], "stop_token")
+        self.assertEqual(choice["stop_str"], "<|im_end|>")
 
 
 if __name__ == "__main__":
