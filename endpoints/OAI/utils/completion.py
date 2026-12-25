@@ -65,6 +65,7 @@ def _compose_response(
     generations: List[dict],
     model_name: Optional[str],
     return_usage,
+    n: int = 1,
 ) -> CompletionResponse:
     """
     Compose a completion response from generations collected in non-streaming mode.
@@ -93,7 +94,10 @@ def _compose_response(
         choices=choices,
         model=model_name,
         usage=(
-            aggregate_usage_stats([get_usage_stats(g) for g in generations])
+            aggregate_usage_stats(
+                [get_usage_stats(g) for g in generations],
+                [g["index"] // n for g in generations],
+            )
             if return_usage
             else None
         ),
@@ -306,6 +310,7 @@ async def stream_generate_completion(
 
         # For aggregating usage
         usage_stats_list = []
+        usage_prompt_groups = []
 
         # Spec wants us to repeat each batch item n times
         total_n = data.n * len(prompts)
@@ -362,10 +367,11 @@ async def stream_generate_completion(
                 remaining_n -= 1
                 if return_usage:
                     usage_stats_list.append(get_usage_stats(generation))
+                    usage_prompt_groups.append(generation["index"] // data.n)
                     if remaining_n == 0:
                         usage_chunk, usage_chunk_dict = _compose_serialize_stream_usage_chunk(
                             request.state.id,
-                            aggregate_usage_stats(usage_stats_list),
+                            aggregate_usage_stats(usage_stats_list, usage_prompt_groups),
                             generation["index"],
                             finish_reason,
                             model_name,
@@ -488,7 +494,11 @@ async def generate_completion(
                 raise r
             generations.append(r)
         response = _compose_response(
-            request.state.id, generations, model.get_served_model_name(model_path), return_usage
+            request.state.id,
+            generations,
+            model.get_served_model_name(model_path),
+            return_usage,
+            data.n,
         )
 
         logger.debug(f"{request_tag(request)} completion finished")
