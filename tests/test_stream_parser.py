@@ -432,10 +432,10 @@ class GlimmerStreamParserTests(unittest.TestCase):
 
 
 class GlimmerToolcallFormatTests(unittest.TestCase):
-    def parse(self, text):
+    def parse(self, text, param_types=None):
         from endpoints.OAI.utils.toolcall_formats.muse_glimmer import parse_toolcalls
 
-        return parse_toolcalls(text)
+        return parse_toolcalls(text, param_types=param_types)
 
     def test_parse_tool_call(self):
         calls = self.parse(
@@ -506,6 +506,24 @@ class GlimmerToolcallFormatTests(unittest.TestCase):
 
     def test_no_invoke_block(self):
         self.assertEqual(self.parse(" to=ns.f<|message|>garbled<|eom|>"), [])
+
+    def test_declared_dotted_name_untouched(self):
+        # A name exactly as registered (even a dotted one) is left alone
+        calls = self.parse(
+            '<atem:invoke name="tool.tool">\n<atem:parameter name="x">a</atem:parameter>\n</atem:invoke>',
+            param_types={"tool.tool": {"x": "string"}},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "tool.tool")
+        self.assertEqual(calls[0].function.arguments, '{"x": "a"}')
+
+    def test_undeclared_repeated_name_collapses(self):
+        calls = self.parse(
+            '<atem:invoke name="bash.bash">\n<atem:parameter name="command">ls</atem:parameter>\n</atem:invoke>',
+            param_types={"other": {}},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "bash")
 
 
 class HarmonyToolcallFormatTests(unittest.TestCase):
