@@ -24,8 +24,8 @@ class Function(BaseModel):
 class ToolSpec(BaseModel):
     """Wrapper for an inner tool function."""
 
-    function: Function
     type: Literal["function"]
+    function: Function
 
 
 class Tool(BaseModel):
@@ -84,5 +84,5 @@ class NamedToolFunction(BaseModel):
 class NamedToolChoice(BaseModel):
     """Represents a named tool choice (forces a specific function call)."""
 
-    function: NamedToolFunction
     type: Literal["function"] = "function"
+    function: NamedToolFunction

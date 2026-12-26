@@ -32,35 +32,49 @@ DETECT = FormatSignature(
     reasoning_tags=("[THINK]", "[/THINK]"),
 )
 
-_TOOLCALL_PAIR = re.compile(
-    r"\[TOOL_CALLS]\s*(\S+?)\s*\[ARGS]\s*(\{.*?)(?=\[TOOL_CALLS]|$)", re.DOTALL
+_TOOLCALL_HEADER = re.compile(
+    r"\[TOOL_CALLS]\s*([^\s\[]+?)\s*(?:\[CALL_ID]\s*([^\s\[]+?)\s*)?\[ARGS]\s*", re.DOTALL
 )
+_JSON_DECODER = json.JSONDecoder()
 
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
-    matches = _TOOLCALL_PAIR.findall(text)
-    if not matches:
-        return []
-
     results = []
-    for func_name, raw_args in matches:
-        func_name = func_name.strip()
-        raw_args = raw_args.strip()
+    pos = 0
+    length = len(text)
+
+    while pos < length:
+        match = _TOOLCALL_HEADER.search(text, pos)
+        if not match:
+            break
+
+        func_name = match.group(1).strip()
+        call_id = match.group(2).strip() if match.group(2) else None
+        arg_pos = match.end()
+
         if not func_name:
+            pos = arg_pos
             continue
 
         try:
-            arguments = json.loads(raw_args)
+            arguments, end_pos = _JSON_DECODER.raw_decode(text, arg_pos)
         except json.JSONDecodeError:
             logger.warning("mistral: Failed to parse tool call arguments")
+            pos = arg_pos
             continue
+
+        pos = end_pos
 
         if not isinstance(arguments, dict):
             logger.warning("mistral: Arguments is not a dict")
             continue
 
         args_json = json.dumps(arguments, ensure_ascii=False)
-        results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
+        func = Tool(name=func_name, arguments=args_json)
+        if call_id:
+            results.append(ToolCall(id=call_id, function=func))
+        else:
+            results.append(ToolCall(function=func))
 
     logger.debug(f"mistral: Parsed {len(results)} tool calls")
     return results

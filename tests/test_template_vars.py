@@ -166,6 +166,42 @@ class ResolveTemplateVarsTests(unittest.TestCase):
         )
         self.assertIs(out["preserve_thinking"], False)
 
+    def test_response_format_json_schema_unwrapped_for_template(self):
+        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+        out = resolve_template_vars(
+            request(
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "person", "schema": schema},
+                }
+            ),
+            container(),
+        )
+        self.assertEqual(out["json_schema"], schema)
+
+    def test_response_format_json_object_maps_to_object_schema(self):
+        out = resolve_template_vars(
+            request(response_format={"type": "json_object"}),
+            container(),
+        )
+        self.assertEqual(out["json_schema"], {"type": "object"})
+
+    def test_top_level_json_schema_mapped(self):
+        schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
+        out = resolve_template_vars(request(json_schema=schema), container())
+        self.assertEqual(out["json_schema"], schema)
+
+    def test_template_vars_json_schema_beats_response_format(self):
+        override = {"type": "object", "properties": {"custom": {"type": "boolean"}}}
+        out = resolve_template_vars(
+            request(
+                response_format={"type": "json_object"},
+                template_vars={"json_schema": override},
+            ),
+            container(),
+        )
+        self.assertEqual(out["json_schema"], override)
+
 
 if __name__ == "__main__":
     unittest.main()

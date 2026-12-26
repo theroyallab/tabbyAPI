@@ -163,9 +163,15 @@ class TagStreamParser:
                 self._holding_ws = True
                 return
 
-        if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
+        if self.in_reasoning and not self.in_tool and (
+            not self.tool_calls_in_reasoning or self.tool_end is None
+        ):
             if tag in (self.tool_start, self.tool_end):
-                # Treat tool tags inside reasoning as plain reasoning text
+                # Treat tool tags inside reasoning as plain reasoning text.
+                # Unclosed tool formats (tool_end is None, e.g. Mistral) can
+                # never exit tool mode once entered, so latching inside
+                # reasoning would swallow the closing reasoning tag and the
+                # entire final response.
                 events.append((REASONING, tag))
                 return
 

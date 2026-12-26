@@ -117,6 +117,32 @@ class TagStreamParserTests(unittest.TestCase):
         self.assertEqual(out["content"], "sure ")
         self.assertEqual(out["tool"], '[TOOL_CALLS][{"name": "f"}]')
 
+    def test_no_end_tag_tool_start_inside_reasoning_does_not_latch(self):
+        # Unclosed tool formats (tool_end=None, e.g. Mistral) must not enter
+        # tool mode inside reasoning, otherwise the closing reasoning tag and
+        # final answer are swallowed into the tool channel.
+        p = TagStreamParser(
+            reasoning_start="[THINK]",
+            reasoning_end="[/THINK]",
+            tool_start="[TOOL_CALLS]",
+            tool_end=None,
+            start_in_reasoning=False,
+            tool_calls_in_reasoning=True,
+        )
+        out = collect(
+            p,
+            [
+                "[THINK]The syntax is [TOOL_CALLS]name[ARGS]{...} but I can answer directly.",
+                "[/THINK]Hello world!",
+            ],
+        )
+        self.assertEqual(
+            out["reasoning"],
+            "The syntax is [TOOL_CALLS]name[ARGS]{...} but I can answer directly.",
+        )
+        self.assertEqual(out["content"], "Hello world!")
+        self.assertEqual(out["tool"], "")
+
     def test_post_reasoning_whitespace_held_and_dropped(self):
         p = qwen_parser(start_in_reasoning=True)
         out = collect(p, ["think", "</think>", "\n\n  \n"])
@@ -1047,3 +1073,76 @@ class Spark25ToolcallFormatTests(unittest.TestCase):
             [(c.function.name, c.function.arguments) for c in calls],
             [("add", '{"a": 2, "b": 3}'), ("get_weather", '{"city": "Tokyo"}')],
         )
+
+
+class MistralToolcallFormatTests(unittest.TestCase):
+    def parse(self, text):
+        from endpoints.OAI.utils.toolcall_formats.mistral import parse_toolcalls
+
+        return parse_toolcalls(text)
+
+    def test_single_and_parallel_calls(self):
+        calls = self.parse(
+            '[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
+            '[TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo"}'
+        )
+        self.assertEqual(
+            [(c.function.name, c.function.arguments) for c in calls],
+            [
+                ("get_weather", '{"location": "Paris"}'),
+                ("get_weather", '{"location": "Tokyo"}'),
+            ],
+        )
+
+    def test_literal_tool_calls_marker_inside_json_string(self):
+        calls = self.parse('[TOOL_CALLS]echo[ARGS]{"text": "Use [TOOL_CALLS] syntax"}')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "echo")
+        self.assertEqual(calls[0].function.arguments, '{"text": "Use [TOOL_CALLS] syntax"}')
+
+    def test_trailing_text_after_json(self):
+        calls = self.parse('[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"} Done!')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "get_weather")
+        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
+
+    def test_optional_v11_call_id(self):
+        calls = self.parse('[TOOL_CALLS]get_weather[CALL_ID]abc123456[ARGS]{"location": "Paris"}')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].id, "abc123456")
+        self.assertEqual(calls[0].function.name, "get_weather")
+        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
+
+    def test_malformed_call_does_not_drop_subsequent_valid_call(self):
+        calls = self.parse(
+            '[TOOL_CALLS]broken[ARGS]{not json[TOOL_CALLS]ping[ARGS]{}'
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "ping")
+        self.assertEqual(calls[0].function.arguments, "{}")
+
+    def test_streamed_through_tag_parser(self):
+        from endpoints.OAI.utils.toolcall_formats.mistral import TOOLCALL_END, TOOLCALL_START
+
+        p = TagStreamParser(
+            reasoning_start="[THINK]",
+            reasoning_end="[/THINK]",
+            tool_start=TOOLCALL_START,
+            tool_end=TOOLCALL_END,
+            start_in_reasoning=False,
+            tool_calls_in_reasoning=True,
+        )
+        text = (
+            "[THINK]Format is [TOOL_CALLS]name[ARGS]{...}; calling weather.[/THINK]"
+            'Checking...[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
+        )
+        out = collect(p, [text[i : i + 5] for i in range(0, len(text), 5)])
+        self.assertEqual(
+            out["reasoning"],
+            "Format is [TOOL_CALLS]name[ARGS]{...}; calling weather.",
+        )
+        self.assertEqual(out["content"], "Checking...")
+        calls = self.parse(out["tool"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.name, "get_weather")
+        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')

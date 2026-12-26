@@ -28,3 +28,5 @@ def test_tool_without_parameters_is_accepted():
     # Defaults are per instance, not shared
     dumped[0]["function"]["parameters"]["properties"]["x"] = 1
     assert "x" not in dumped[1]["function"]["parameters"]["properties"]
+    # Key order matches OpenAI and mistral-common ("type" before "function")
+    assert list(dumped[0].keys()) == ["type", "function"]

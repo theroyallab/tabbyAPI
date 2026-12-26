@@ -601,13 +601,40 @@ PRESERVE_REASONING_VARS = {
 }
 
 
+def _resolve_template_json_schema(data: ChatCompletionRequest) -> Optional[dict]:
+    """
+    Resolve the request's JSON schema (from response_format or top-level
+    json_schema) as a plain schema dict for chat templates that encode
+    structured-output schemas in model settings (e.g. Mistral v15).
+    """
+
+    schema = None
+    if data.response_format is not None:
+        if data.response_format.type in ("json_object", "json"):
+            schema = {"type": "object"}
+        elif data.response_format.type == "json_schema":
+            schema = data.response_format.json_schema
+    if schema is None:
+        schema = data.json_schema
+    if schema is None:
+        return None
+    if isinstance(schema, str):
+        try:
+            schema = json.loads(schema)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    if isinstance(schema, dict) and "schema" in schema and "name" in schema:
+        schema = schema["schema"]
+    return schema if isinstance(schema, dict) else None
+
+
 def resolve_template_vars(data: ChatCompletionRequest, container) -> dict:
     """
     Merge chat template variables from all sources. Priority, lowest to
     highest: PRESERVE_REASONING_VARS if there's reasoning to preserve, the
     model's template_vars_default, the request's reasoning object, the
-    request's flat reasoning_effort/enable_thinking/verbosity fields, the
-    request's template_vars, then the model's template_vars_force.
+    request's flat reasoning_effort/enable_thinking/verbosity/json_schema
+    fields, the request's template_vars, then the model's template_vars_force.
     """
 
     request_vars = {}
@@ -627,6 +654,10 @@ def resolve_template_vars(data: ChatCompletionRequest, container) -> dict:
         request_vars["enable_thinking"] = data.enable_thinking
     if data.verbosity is not None:
         request_vars["verbosity"] = data.verbosity
+
+    json_schema = _resolve_template_json_schema(data)
+    if json_schema is not None:
+        request_vars["json_schema"] = json_schema
 
     request_vars.update(data.template_vars)
 
