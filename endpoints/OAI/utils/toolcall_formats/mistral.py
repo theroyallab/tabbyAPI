@@ -32,8 +32,10 @@ DETECT = FormatSignature(
     reasoning_tags=("[THINK]", "[/THINK]"),
 )
 
+_PREFIX = r"\s*(\S+?)\s*\[ARGS]\s*"
+TOOLCALL_HEADER = re.compile(_PREFIX + r"\{")
 _TOOLCALL_PAIR = re.compile(
-    r"\[TOOL_CALLS]\s*(\S+?)\s*\[ARGS]\s*(\{.*?)(?=\[TOOL_CALLS]|$)", re.DOTALL
+    re.escape(TOOLCALL_START) + _PREFIX + r"(\{.*?)(?=\[TOOL_CALLS]|$)", re.DOTALL
 )
 
 
