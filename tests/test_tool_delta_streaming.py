@@ -2,8 +2,8 @@
 Wiring tests for incremental tool_calls delta streaming in
 _chat_stream_collector: fragment frames are emitted while generating, the
 authoritative end-of-stream parse is skipped when fragments were streamed
-(and kept as fallback when they were not), non-streaming and non-qwen
-backends are unaffected.
+(and kept as fallback when they were not), non-streaming and formats
+without a delta streamer are unaffected.
 
 The backend container is mocked, following the mock style of the other
 unit tests in this directory.
@@ -111,6 +111,33 @@ async def run_collector(mc, params, streaming=True):
 
 
 class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mistral_stream_matches_non_streaming(self):
+        # The request declares city as a string. Mistral supplies actual JSON
+        # types, so the schema must not coerce the second call's number.
+        text = (
+            '[TOOL_CALLS]get_weather[ARGS]{"city":"Montr\\u00e9al"}'
+            '[TOOL_CALLS]get_weather[ARGS]{"city":1.20e2}'
+        )
+        mc = make_mc(pieces(text, 1), tool_format="mistral", reasoning=False)
+        frames, _ = await run_collector(mc, make_request())
+        _, result = await run_collector(mc, make_request(), streaming=False)
+
+        deltas = [d for f in frames for d in f.get("delta_tool_calls", [])]
+        self.assertEqual([d["index"] for d in deltas if "id" in d], [0, 1])
+        self.assertGreater(len(deltas), 2)
+        self.assertEqual(len(result["tool_calls"]), 2)
+        for i, call in enumerate(result["tool_calls"]):
+            args = "".join(d["function"]["arguments"] for d in deltas if d["index"] == i)
+            self.assertEqual(args, call["function"]["arguments"])
+        self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+        self.assertEqual(frames[-1]["delta_tool_calls"], "")
+
+    async def test_mistral_falls_back_without_an_argument_object(self):
+        mc = make_mc(["[TOOL_CALLS]get_weather[ARGS][]"], tool_format="mistral")
+        frames, _ = await run_collector(mc, make_request())
+        self.assertFalse(any(f.get("delta_tool_calls") for f in frames))
+        self.assertEqual(frames[-1]["delta_tool_calls"], [])
+
     async def test_tool_call_streams_incremental_frames(self):
         chunks = pieces(RS + "thinking" + RE) + pieces(tool_text())
         mc = make_mc(chunks)
