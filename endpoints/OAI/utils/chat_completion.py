@@ -996,6 +996,11 @@ async def _chat_stream_collector(
             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
                 collected_logprobs += generation["logprobs_content"]
 
+            # Partial tool deltas can precede a length limit, cancellation or loop.
+            # Only a normal stop should become a tool-call finish.
+            if finish_reason == "stop" and full_tool:
+                generation["finish_reason"] = "tool_calls"
+
             # Add the output and emit
             if streaming_mode:
                 # A chunk can span the end of the reasoning phase (merged
@@ -1035,7 +1040,6 @@ async def _chat_stream_collector(
                         generation["delta_tool_calls"] = _parse_tool_calls(
                             full_tool, tool_format, label, param_types
                         )
-                    generation["finish_reason"] = "tool_calls"
                 await gen_queue.put(generation)
 
             # End
@@ -1050,8 +1054,6 @@ async def _chat_stream_collector(
             generation["reasoning_content"] = full_reasoning
             generation["content"] = full_content if has_content else None
             generation["tool_calls"] = _parse_tool_calls(full_tool, tool_format, label, param_types)
-            if full_tool:
-                generation["finish_reason"] = "tool_calls"
             return generation
 
     except Exception as e:
