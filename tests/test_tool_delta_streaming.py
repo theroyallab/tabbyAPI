@@ -46,7 +46,7 @@ def pieces(text, n=5):
     return [text[i : i + n] for i in range(0, len(text), n)]
 
 
-def make_mc(chunks, **overrides):
+def make_mc(chunks, finish_reason="stop", eos_reason="eot", **overrides):
     mc = SimpleNamespace(
         harmony=False,
         muse_glimmer=False,
@@ -63,7 +63,7 @@ def make_mc(chunks, **overrides):
     async def stream_generate(*args, **kwargs):
         for chunk in chunks:
             yield {"text": chunk, "token_ids": [1] * max(1, len(chunk) // 4)}
-        yield {"text": "", "finish_reason": "stop", "eos_reason": "eot"}
+        yield {"text": "", "finish_reason": finish_reason, "eos_reason": eos_reason}
 
     mc.stream_generate = stream_generate
     mc.constrain_generation_output = lambda *a, **k: False
@@ -141,6 +141,25 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         final = frames[-1]
         self.assertEqual(final["finish_reason"], "tool_calls")
         self.assertEqual(final["delta_tool_calls"], "")
+
+    async def test_interrupted_tool_call_keeps_backend_finish_reason(self):
+        # Stop inside the argument, after the client has received tool deltas.
+        chunks = pieces(tool_text().split(CITY)[0] + "Amsterdam")
+        for reason, eos in (
+            ("length", "max_new_tokens"),
+            ("abort", "cancelled"),
+            ("repetition", "loop_detected"),
+        ):
+            mc = make_mc(chunks, finish_reason=reason, eos_reason=eos)
+            with self.subTest(reason=reason, streaming=True):
+                frames, _ = await run_collector(mc, make_request())
+                self.assertTrue(any(f.get("delta_tool_calls") for f in frames[:-1]))
+                self.assertEqual(frames[-1]["finish_reason"], reason)
+
+            with self.subTest(reason=reason, streaming=False):
+                _, result = await run_collector(mc, make_request(), streaming=False)
+                self.assertEqual(result["finish_reason"], reason)
+                self.assertFalse(result["tool_calls"])
 
     async def test_fallback_when_streamer_emits_nothing(self):
         # tool-channel text without any function block: full_tool is
