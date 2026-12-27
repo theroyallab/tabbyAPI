@@ -2625,7 +2625,7 @@ class ExllamaV3Container:
 
         # Prompt
         prompt_tokens = result.get("prompt_tokens")
-        cached_tokens = round(result.get("cached_tokens"), 2)
+        cached_tokens = int(result.get("cached_tokens") or 0)
         prompt_time = round(result.get("time_prefill"), 2)
         prompt_ts = (
             "Indeterminate"
