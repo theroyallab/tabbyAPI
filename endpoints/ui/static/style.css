@@ -387,6 +387,11 @@ a.sidebar-item { color: inherit; text-decoration: none; }
   margin-left: 1px;
 }
 
+/* Hide the response cursor while reasoning is streaming */
+.message-body.streaming:has(.reasoning.thinking) .content::after {
+  content: none;
+}
+
 @keyframes blink { 50% { opacity: 0; } }
 
 /* While streaming formatted text, the cursor follows the last block */
@@ -585,6 +590,28 @@ a.sidebar-item { color: inherit; text-decoration: none; }
 .reasoning summary {
   cursor: pointer;
   user-select: none;
+}
+
+.reasoning-state:not(:empty) {
+  margin-left: 6px;
+}
+
+.reasoning.thinking .reasoning-state:not(:empty)::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  margin-right: 6px;
+  vertical-align: 1px;
+  animation: pulse 1s infinite alternate;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reasoning.thinking .reasoning-state:not(:empty)::before {
+    animation: none;
+  }
 }
 
 .reasoning .reasoning-text {

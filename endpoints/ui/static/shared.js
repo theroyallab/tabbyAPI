@@ -44,7 +44,10 @@ export function remove(key) {
 }
 
 // Connection and display settings, shared by both pages
-export const settings = Object.assign({ baseUrl: "", apiKey: "", theme: "", markdown: true }, load("settings", {}));
+export const settings = Object.assign(
+  { baseUrl: "", apiKey: "", theme: "", markdown: true, collapseReasoning: false },
+  load("settings", {}),
+);
 // Theme names from before the theme menu ("light", "dark") map to their new names
 settings.theme = window.tabbyTheme.normalize(settings.theme);
 

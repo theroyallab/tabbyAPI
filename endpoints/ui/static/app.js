@@ -872,12 +872,21 @@ function renderMessage(msg, index) {
 
   let reasoningText = null;
   let reasoningBox = null;
+  let reasoningState = null;
   if (msg.role === "assistant" && (msg.reasoning || streaming)) {
     reasoningText = el("div", { class: "reasoning-text" }, msg.reasoning || "");
+    reasoningState = el(
+      "span",
+      { class: "reasoning-state" },
+      !streaming && msg.reasoningSeconds ? `${msg.reasoningSeconds}s` : "",
+    );
     reasoningBox = el(
       "details",
-      { class: "reasoning", open: !msg.content },
-      el("summary", {}, "Reasoning"),
+      {
+        class: "reasoning" + (streaming ? " thinking" : ""),
+        open: !settings.collapseReasoning && !msg.content,
+      },
+      el("summary", {}, "Reasoning", reasoningState),
       reasoningText,
     );
     reasoningBox.hidden = !msg.reasoning;
@@ -913,7 +922,7 @@ function renderMessage(msg, index) {
 
   body.append(el("div", { class: "message-meta" }, stats, actions));
 
-  if (streaming) live = { body, content, reasoningText, reasoningBox, error, stats };
+  if (streaming) live = { body, content, reasoningText, reasoningBox, reasoningState, error, stats };
 
   return el(
     "div",
@@ -962,6 +971,15 @@ function updateLive() {
   if (live.reasoningText) {
     live.reasoningText.textContent = msg.reasoning;
     live.reasoningBox.hidden = !msg.reasoning;
+    if (msg.content) {
+      live.reasoningBox.classList.remove("thinking");
+      if (!gen.reasoningEndedAt) gen.reasoningEndedAt = Date.now();
+    }
+    if (msg.reasoning) {
+      const end = gen.reasoningEndedAt || Date.now();
+      const seconds = Math.max(1, Math.round((end - gen.startedAt) / 1000));
+      live.reasoningState.textContent = `${seconds}s`;
+    }
     if (msg.content && !gen.collapsedReasoning) {
       live.reasoningBox.open = false;
       gen.collapsedReasoning = true;
@@ -1086,7 +1104,13 @@ async function generate() {
   s.messages.push(msg);
 
   const controller = new AbortController();
-  state.generating = { session: s, message: msg, controller, collapsedReasoning: false };
+  state.generating = {
+    session: s,
+    message: msg,
+    controller,
+    collapsedReasoning: false,
+    startedAt: Date.now(),
+  };
   setStatus("");
   renderThread();
 
@@ -1131,7 +1155,15 @@ async function generate() {
       if (e.status === 401) openConnectionDialog();
     }
   } finally {
-    if (!msg.reasoning) delete msg.reasoning;
+    if (msg.reasoning) {
+      const gen = state.generating;
+      msg.reasoningSeconds = Math.max(
+        1,
+        Math.round(((gen.reasoningEndedAt || Date.now()) - gen.startedAt) / 1000),
+      );
+    } else {
+      delete msg.reasoning;
+    }
     state.generating = null;
     if (!s.deleted) persistSession(s);
     if (session === s) renderThread();
@@ -2152,6 +2184,11 @@ function applyFormatting() {
   $("markdown-label").textContent = `Replies: ${settings.markdown ? "formatted" : "raw text"}`;
 }
 
+function applyReasoning() {
+  $("reasoning-label").textContent = `Reasoning: ${settings.collapseReasoning ? "collapsed" : "expanded"}`;
+  $("toggle-reasoning").setAttribute("aria-pressed", String(settings.collapseReasoning));
+}
+
 function closeDrawers() {
   $("sidebar").classList.remove("open");
   $("panel").classList.remove("open");
@@ -2340,6 +2377,13 @@ function bindEvents() {
     if (!isNotebook(session)) renderThread();
   });
 
+  $("toggle-reasoning").addEventListener("click", () => {
+    settings.collapseReasoning = !settings.collapseReasoning;
+    save("settings", settings);
+    applyReasoning();
+    if (!isNotebook(session)) renderThread();
+  });
+
   $("theme-select").addEventListener("change", () => {
     settings.theme = $("theme-select").value;
     save("settings", settings);
@@ -2374,6 +2418,7 @@ async function init() {
   renderThemeMenu();
   applyTheme();
   applyFormatting();
+  applyReasoning();
   applySidePanels();
   bindEvents();
 
