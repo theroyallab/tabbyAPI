@@ -40,7 +40,15 @@ from endpoints.OAI.types.completion import (
     chat_logprobs_to_completion_logprobs,
 )
 from endpoints.OAI.types.common import Timings, UsageStats
-from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    PerTokenTimings,
+    aggregate_usage_stats,
+    consume_prefill_progress,
+    get_stream_timings,
+    get_timings,
+    get_usage_stats,
+    stamp_live_timings,
+)
 
 
 def _gen_label(request: Request, endpoint: str, n: int, task_idx: int, stream: bool) -> str:
@@ -167,7 +175,12 @@ def _compose_serialize_stream_chunk(
     s = json.dumps(data, ensure_ascii=False)  # TODO: Investigate ensure_ascii
 
     # Check if no data
-    is_empty = not delta_content and not progress and not (finish_reason and not suppress_finish)
+    is_empty = (
+        not delta_content
+        and not progress
+        and timings is None
+        and not (finish_reason and not suppress_finish)
+    )
     return s, data, finish_reason, is_empty
 
 
@@ -240,6 +253,10 @@ async def _stream_collector(
     full_content = ""
     collected_logprobs = []
 
+    # Live per-chunk timings (llama.cpp's timings_per_token), full slot-stats
+    # shape on every chunk; the last chunk carries get_timings instead
+    per_token_timings = PerTokenTimings() if params.timings_per_token else None
+
     try:
         new_generation = mc.stream_generate(
             request_id,
@@ -255,9 +272,8 @@ async def _stream_collector(
         async for generation in new_generation:
             generation["index"] = task_idx
 
-            # Forward prefill progress events straight to the stream
-            if "_prefill_progress" in generation:
-                if streaming_mode and gen_queue is not None:
+            if consume_prefill_progress(generation, per_token_timings):
+                if params.return_progress and streaming_mode and gen_queue is not None:
                     await gen_queue.put(generation)
                 continue
 
@@ -275,6 +291,7 @@ async def _stream_collector(
                         content=collected_logprobs
                     )
                     collected_logprobs = []
+                stamp_live_timings(generation, per_token_timings)
                 generation["delta_content"] = delta_content
                 await gen_queue.put(generation)
 
@@ -355,12 +372,16 @@ async def stream_generate_completion(
             if isinstance(generation, Exception):
                 raise generation
 
-            # llama-server attaches timings to the stream's last chunk: the usage
-            # chunk when include_usage is set, otherwise the chunk carrying
-            # finish_reason. Timings describe one generation, so several choices
-            # or batch prompts report none.
-            timings = get_timings(generation) if total_n == 1 else None
+            # llama-server attaches full timings to the last chunk; timings_per_token
+            # adds a running figure to earlier ones. With include_usage, the finish
+            # chunk hands its timings to the usage chunk that follows it.
             suppress_finish = return_usage and remaining_n == 1
+            final_timings, chunk_timings = get_stream_timings(
+                generation,
+                single_generation=total_n == 1,
+                timings_per_token=data.timings_per_token,
+                suppress_finish=suppress_finish,
+            )
 
             # Create and serialize chunk
             chunk, _, finish_reason, is_empty = _compose_serialize_stream_chunk(
@@ -368,7 +389,7 @@ async def stream_generate_completion(
                 generation,
                 model_name,
                 suppress_finish,
-                None if suppress_finish else timings,
+                chunk_timings,
             )
             if not is_empty:
                 yield chunk
@@ -388,7 +409,7 @@ async def stream_generate_completion(
                             generation["index"],
                             finish_reason,
                             model_name,
-                            timings,
+                            final_timings,
                             eos_reason=generation.get("eos_reason"),
                             stop_str=generation.get("stop_str"),
                         )

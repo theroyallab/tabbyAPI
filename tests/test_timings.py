@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from pathlib import Path
@@ -18,7 +19,12 @@ from endpoints.OAI.utils.chat_completion import (
 from endpoints.OAI.utils.chat_completion import (
     _compose_serialize_stream_usage_chunk as compose_chat_usage_chunk,
 )
-from endpoints.OAI.utils.common_ import get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    PerTokenTimings,
+    get_stream_timings,
+    get_timings,
+    get_usage_stats,
+)
 from endpoints.OAI.utils.completion import (
     _compose_response as compose_text_response,
 )
@@ -28,6 +34,21 @@ from endpoints.OAI.utils.completion import (
 from endpoints.OAI.utils.completion import (
     _compose_serialize_stream_usage_chunk as compose_text_usage_chunk,
 )
+
+
+def live_timings(**overrides):
+    base = dict(
+        cache_n=0,
+        prompt_n=0,
+        prompt_ms=0.0,
+        prompt_per_token_ms=0.0,
+        prompt_per_second=0.0,
+        predicted_n=3,
+        predicted_ms=60.0,
+        predicted_per_token_ms=20.0,
+        predicted_per_second=50.0,
+    )
+    return Timings(**{**base, **overrides})
 
 
 def generation(**overrides):
@@ -313,6 +334,10 @@ class StreamAttachTests(unittest.TestCase):
         self.assertEqual(response.model, "my-model")
         self.assertEqual(response.id, "chatcmpl-abc")
 
+    def test_timings_per_token_defaults_false(self):
+        self.assertFalse(ChatCompletionRequest(model="m", messages=[]).timings_per_token)
+        self.assertFalse(CompletionRequest(model="m", prompt="hi").timings_per_token)
+
     def test_stream_chunk_draft_keys_follow_the_timings_object(self):
         chunk = generation()
         del chunk["draft_accept"]
@@ -372,6 +397,153 @@ class StreamUsageFinishTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(choice["eos_reason"], "stop_token")
         self.assertEqual(choice["stop_str"], "<|im_end|>")
+
+
+class PerTokenTimingsTests(unittest.TestCase):
+    def test_nothing_stamped_before_the_first_chunk(self):
+        per_token = PerTokenTimings()
+        self.assertIsNone(per_token.stamp({"text": ""}))
+        self.assertIsNone(per_token.stamp({"generated_tokens": 0}))
+        self.assertIsNone(per_token.stamp({"generated_tokens": 3}))
+
+    def test_stamp_has_llama_cpp_shape_without_draft_keys(self):
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 1})
+        stamped = per_token.stamp({"generated_tokens": 3}).model_dump(mode="json")
+
+        expected = set(Timings.model_fields) - {"draft_n", "draft_n_accepted"}
+        self.assertEqual(set(stamped), expected)
+
+    def test_predicted_rate_uses_first_chunk_baseline(self):
+        # A first speculative chunk can carry several tokens; exclude them
+        # from later counts and measure elapsed time from that chunk on
+        per_token = PerTokenTimings()
+        with patch("endpoints.OAI.utils.common_.monotonic", side_effect=[0.0, 1.0, 2.0]):
+            self.assertIsNone(per_token.stamp({"generated_tokens": 4}))
+            second = per_token.stamp({"generated_tokens": 10})
+            third = per_token.stamp({"generated_tokens": 12})
+
+        self.assertEqual(second.predicted_n, 6)
+        self.assertEqual(second.predicted_ms, 1000.0)
+        self.assertAlmostEqual(second.predicted_per_token_ms, 1000 / 6)
+        self.assertEqual(second.predicted_per_second, 6.0)
+        self.assertEqual(third.predicted_n, 8)
+        self.assertEqual(third.predicted_ms, 2000.0)
+        self.assertEqual(third.predicted_per_token_ms, 250.0)
+        self.assertEqual(third.predicted_per_second, 4.0)
+
+    def test_prefill_progress_feeds_prompt_side(self):
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 1})
+        stamped = per_token.stamp({"generated_tokens": 2})
+        self.assertEqual(stamped.cache_n, 0)
+        self.assertEqual(stamped.prompt_n, 0)
+        self.assertEqual(stamped.prompt_ms, 0.0)
+        self.assertEqual(stamped.prompt_per_second, 0.0)
+
+        per_token.observe_prefill({"total": 1000, "cache": 900, "time_ms": 60})
+        stamped = per_token.stamp({"generated_tokens": 3})
+        self.assertEqual(stamped.cache_n, 900)
+        self.assertEqual(stamped.prompt_n, 100)
+        self.assertEqual(stamped.prompt_ms, 60.0)
+        self.assertEqual(stamped.prompt_per_token_ms, 0.6)
+        self.assertAlmostEqual(stamped.prompt_per_second, 1666.6666666666667)
+
+        # Partial prefill uses processed, not total, for the rate
+        per_token.observe_prefill(
+            {"total": 1000, "cache": 600, "processed": 700, "time_ms": 50}
+        )
+        mid = per_token.stamp({"generated_tokens": 4})
+        self.assertEqual(mid.prompt_n, 100)
+        self.assertAlmostEqual(mid.prompt_per_second, 2000.0)
+
+        per_token.observe_prefill(
+            {"total": 1000, "cache": 600, "processed": 1000, "time_ms": 200}
+        )
+        final = per_token.stamp({"generated_tokens": 5})
+        self.assertEqual(final.prompt_n, 400)
+        self.assertEqual(final.prompt_per_second, 2000.0)
+
+        # Prefill progress without a time stamp leaves rates at zero
+        per_token = PerTokenTimings()
+        per_token.stamp({"generated_tokens": 1})
+        per_token.observe_prefill({"total": 1000, "cache": 900})
+        stamped = per_token.stamp({"generated_tokens": 2})
+        self.assertEqual(stamped.prompt_ms, 0.0)
+        self.assertEqual(stamped.prompt_per_second, 0.0)
+
+
+class PerTokenCollectorTests(unittest.TestCase):
+    def test_prefill_progress_feeds_timings_without_sse_progress(self):
+        async def fake_stream(*args, **kwargs):
+            yield {"_prefill_progress": {"total": 1000, "cache": 900, "time_ms": 60}}
+            yield {"text": "a", "generated_tokens": 1}
+            yield {"text": "b", "generated_tokens": 2}
+
+        params = CompletionRequest(model="m", prompt="hi", timings_per_token=True)
+        queue = asyncio.Queue()
+        container = SimpleNamespace(stream_generate=fake_stream)
+
+        with patch.object(completion.model, "container", container):
+            asyncio.run(
+                completion._stream_collector(
+                    0, queue, "id", "hi", params, disconnect_handler=None
+                )
+            )
+
+        chunks = [queue.get_nowait() for _ in range(queue.qsize())]
+        self.assertEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertNotIn("prompt_progress", chunk)
+            self.assertNotIn("_prefill_progress", chunk)
+        self.assertNotIn("timings", chunks[0])
+        self.assertEqual(chunks[1]["timings"].prompt_n, 100)
+        self.assertEqual(chunks[1]["timings"].predicted_n, 1)
+
+
+class StreamTimingSelectionTests(unittest.TestCase):
+    def test_midstream_keeps_live_timings_under_include_usage(self):
+        live = live_timings(predicted_n=5, predicted_per_second=42.0)
+        chunk = {"index": 0, "delta_content": "hi", "timings": live}
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=True,
+            timings_per_token=True,
+            suppress_finish=True,
+        )
+
+        self.assertIsNone(final)
+        self.assertIs(on_chunk, live)
+
+    def test_finish_chunk_hands_final_timings_to_usage_chunk(self):
+        chunk = generation()
+        chunk["timings"] = live_timings(predicted_n=1, predicted_per_second=99.0)
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=True,
+            timings_per_token=True,
+            suppress_finish=True,
+        )
+
+        self.assertIsInstance(final, Timings)
+        self.assertEqual(final.predicted_n, 50)
+        self.assertIsNone(on_chunk)
+
+    def test_n_greater_than_one_keeps_live_per_choice_stats(self):
+        live = live_timings(predicted_per_second=42.0)
+        chunk = generation(timings=live)
+
+        final, on_chunk = get_stream_timings(
+            chunk,
+            single_generation=False,
+            timings_per_token=True,
+            suppress_finish=False,
+        )
+
+        self.assertIsNone(final)
+        self.assertIs(on_chunk, live)
 
 
 if __name__ == "__main__":

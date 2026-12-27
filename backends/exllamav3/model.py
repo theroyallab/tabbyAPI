@@ -3044,6 +3044,7 @@ class ExllamaV3Container:
         metrics_result = {}
         # Only the OAI request types carry these flags; Kobold requests don't
         return_progress = bool(getattr(params, "return_progress", False))
+        want_prefill_stats = return_progress or bool(getattr(params, "timings_per_token", False))
         stop_after_output = bool(getattr(params, "stop_after_output", False))
         stopped_at_output = False
         prefill_start_time: float | None = None
@@ -3065,7 +3066,7 @@ class ExllamaV3Container:
                     job_status.prefill(
                         result.get("curr_progress", 0), result.get("max_progress", 0)
                     )
-                    if return_progress and prefill_start_time is not None:
+                    if want_prefill_stats and prefill_start_time is not None:
                         # Time since the engine began prefill for this job. The
                         # started event and the first prefill event often arrive
                         # in the same batch, so the event stamp lags by a chunk
