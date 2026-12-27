@@ -94,7 +94,7 @@ function loadLibrary(name) {
 const formattedContent = new WeakMap();
 
 function reformatReplies() {
-  const stick = nearBottom();
+  const stick = threadFollow;
   for (const node of document.querySelectorAll("#messages .content.markdown")) {
     const msg = formattedContent.get(node);
     if (msg) setContent(node, msg);
@@ -837,14 +837,18 @@ function renderSessionList() {
 let live = null;
 let renderQueued = false;
 
+let threadFollow = true;
+let lastThreadScrollTop = 0;
+
 function nearBottom() {
   const t = $("thread");
-  return t.scrollHeight - t.scrollTop - t.clientHeight < 80;
+  return t.scrollHeight - t.scrollTop - t.clientHeight <= 24;
 }
 
 function scrollToBottom() {
   const t = $("thread");
   t.scrollTop = t.scrollHeight;
+  lastThreadScrollTop = t.scrollTop;
 }
 
 function statsText(msg) {
@@ -965,6 +969,7 @@ function renderThread() {
   updateSystemPreview();
   $("empty-state").hidden = session.messages.length > 0;
   updateComposer();
+  threadFollow = true;
   scrollToBottom();
 }
 
@@ -973,7 +978,6 @@ function updateLive() {
   const gen = state.generating;
   if (!live || !gen || gen.session !== session) return;
 
-  const stick = nearBottom();
   const msg = gen.message;
   setContent(live.content, msg);
   if (live.reasoningText) {
@@ -994,7 +998,7 @@ function updateLive() {
     }
   }
   live.stats.textContent = statsText(msg);
-  if (stick) scrollToBottom();
+  if (threadFollow) scrollToBottom();
 }
 
 function queueLiveUpdate() {
@@ -1489,7 +1493,10 @@ function renderNotebook() {
 function writeToEditor(start, end, text, view = {}) {
   let area = $("notebook-text");
   const moved = view.scrollTop !== undefined && area.scrollTop !== view.scrollTop;
-  if (moved) view.follow = area.scrollHeight - area.scrollTop - area.clientHeight < 80;
+  if (moved) {
+    const dist = area.scrollHeight - area.scrollTop - area.clientHeight;
+    view.follow = area.scrollTop > view.scrollTop ? dist <= 24 : dist <= 1;
+  }
   const scrollTop = area.scrollTop;
 
   view.inserting = true;
@@ -2392,6 +2399,27 @@ function bindEvents() {
     applyReasoning();
     if (!isNotebook(session)) renderThread();
   });
+
+  const thread = $("thread");
+  thread.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.deltaY < 0 && thread.scrollHeight > thread.clientHeight) threadFollow = false;
+      else if (e.deltaY > 0 && nearBottom()) threadFollow = true;
+    },
+    { passive: true },
+  );
+  thread.addEventListener(
+    "scroll",
+    () => {
+      const top = thread.scrollTop;
+      const dist = thread.scrollHeight - top - thread.clientHeight;
+      if (top < lastThreadScrollTop && dist > 1) threadFollow = false;
+      else if (top > lastThreadScrollTop && dist <= 24) threadFollow = true;
+      lastThreadScrollTop = top;
+    },
+    { passive: true },
+  );
 
   $("theme-select").addEventListener("change", () => {
     settings.theme = $("theme-select").value;
