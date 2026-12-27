@@ -163,8 +163,10 @@ class TagStreamParser:
                 self._holding_ws = True
                 return
 
-        if self.in_reasoning and not self.in_tool and (
-            not self.tool_calls_in_reasoning or self.tool_end is None
+        if (
+            self.in_reasoning
+            and not self.in_tool
+            and (not self.tool_calls_in_reasoning or self.tool_end is None)
         ):
             if tag in (self.tool_start, self.tool_end):
                 # Treat tool tags inside reasoning as plain reasoning text.
