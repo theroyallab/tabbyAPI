@@ -388,7 +388,7 @@ a.sidebar-item { color: inherit; text-decoration: none; }
 }
 
 /* Hide the response cursor while reasoning is streaming */
-.message-body.streaming:has(.reasoning.thinking) .content::after {
+.message-body.streaming:has(.reasoning.thinking:not([hidden])) .content::after {
   content: none;
 }
 

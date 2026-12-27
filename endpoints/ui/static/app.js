@@ -874,16 +874,24 @@ function renderMessage(msg, index) {
   let reasoningBox = null;
   let reasoningState = null;
   if (msg.role === "assistant" && (msg.reasoning || streaming)) {
+    const thinking = streaming && !!msg.reasoning && !msg.content;
+    const gen = streaming ? state.generating : null;
+    let reasoningSeconds = !streaming ? msg.reasoningSeconds : null;
+    if (streaming && msg.reasoning && gen) {
+      const start = gen.reasoningStartedAt || gen.startedAt;
+      const end = gen.reasoningEndedAt || Date.now();
+      reasoningSeconds = Math.max(1, Math.round((end - start) / 1000));
+    }
     reasoningText = el("div", { class: "reasoning-text" }, msg.reasoning || "");
     reasoningState = el(
       "span",
       { class: "reasoning-state" },
-      !streaming && msg.reasoningSeconds ? `${msg.reasoningSeconds}s` : "",
+      reasoningSeconds ? `${reasoningSeconds}s` : "",
     );
     reasoningBox = el(
       "details",
       {
-        class: "reasoning" + (streaming ? " thinking" : ""),
+        class: "reasoning" + (thinking ? " thinking" : ""),
         open: !settings.collapseReasoning && !msg.content,
       },
       el("summary", {}, "Reasoning", reasoningState),
@@ -971,13 +979,13 @@ function updateLive() {
   if (live.reasoningText) {
     live.reasoningText.textContent = msg.reasoning;
     live.reasoningBox.hidden = !msg.reasoning;
-    if (msg.content) {
-      live.reasoningBox.classList.remove("thinking");
-      if (!gen.reasoningEndedAt) gen.reasoningEndedAt = Date.now();
-    }
+    if (msg.reasoning && !gen.reasoningStartedAt) gen.reasoningStartedAt = Date.now();
+    if (msg.content && msg.reasoning && !gen.reasoningEndedAt) gen.reasoningEndedAt = Date.now();
+    live.reasoningBox.classList.toggle("thinking", !!msg.reasoning && !msg.content);
     if (msg.reasoning) {
+      const start = gen.reasoningStartedAt || gen.startedAt;
       const end = gen.reasoningEndedAt || Date.now();
-      const seconds = Math.max(1, Math.round((end - gen.startedAt) / 1000));
+      const seconds = Math.max(1, Math.round((end - start) / 1000));
       live.reasoningState.textContent = `${seconds}s`;
     }
     if (msg.content && !gen.collapsedReasoning) {
@@ -1157,9 +1165,10 @@ async function generate() {
   } finally {
     if (msg.reasoning) {
       const gen = state.generating;
+      const start = gen.reasoningStartedAt || gen.startedAt;
       msg.reasoningSeconds = Math.max(
         1,
-        Math.round(((gen.reasoningEndedAt || Date.now()) - gen.startedAt) / 1000),
+        Math.round(((gen.reasoningEndedAt || Date.now()) - start) / 1000),
       );
     } else {
       delete msg.reasoning;
