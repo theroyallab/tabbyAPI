@@ -54,7 +54,7 @@ def get_served_model_name(model_dir: Optional[pathlib.Path] = None) -> Optional[
     return model_dir.name if model_dir else None
 
 
-# Serializes model loads and swaps. The container's load_lock is per-instance
+# Serializes model loads, unloads, and swaps. The container's load_lock is per-instance
 # and can't order operations that span two containers.
 load_lock = asyncio.Lock()
 
@@ -197,13 +197,28 @@ async def apply_load_defaults(
     return merged_kwargs
 
 
-async def unload_model(skip_wait: bool = False, shutdown: bool = False):
-    """Unloads a model"""
+async def _unload_model_locked(skip_wait: bool = False, shutdown: bool = False, expected=None):
+    """Unloads the current model. Caller must hold load_lock."""
     global container
 
-    await container.unload(skip_wait=skip_wait, shutdown=shutdown)
+    target = container
+    if target is None or (expected is not None and target is not expected):
+        return
+    try:
+        await target.unload(skip_wait=skip_wait, shutdown=shutdown)
+    except BaseException:
+        if getattr(target, "model", None) is None:
+            container = None
+            sampling.clear_model_overrides()
+        raise
     container = None
     sampling.clear_model_overrides()
+
+
+async def unload_model(skip_wait: bool = False, shutdown: bool = False, expected=None):
+    """Unloads a model"""
+    async with load_lock:
+        await _unload_model_locked(skip_wait=skip_wait, shutdown=shutdown, expected=expected)
 
 
 async def unload_failed_container(failed_container, exc: Exception):
@@ -251,7 +266,7 @@ async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, *
 
             if container.loaded:
                 logger.info("Unloading existing model.")
-                await unload_model()
+                await _unload_model_locked()
 
         # Reset to prepare for a new container
         container = None
