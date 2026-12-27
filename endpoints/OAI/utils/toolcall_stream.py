@@ -31,13 +31,14 @@ Two parts, so that a format only has to supply a tokenizer:
   QwenToolCallDeltaStreamer is the tokenizer for the qwen3_coder pseudo-XML
   (<function=NAME> ... <parameter=KEY>VALUE</parameter> ... </function>),
   consuming TOOL-channel text as TagStreamParser produces it (the format's own
-  wrapper tags included) and driving the emitter. Other formats register their
-  tokenizer in DELTA_STREAMERS.
+  wrapper tags included) and driving the emitter. MistralToolCallDeltaStreamer
+  receives JSON directly, so it sends normalized argument fragments to the
+  same emitter without inferring types from text or the request schema.
 
 Guarantee: for well-formed calls, the concatenation of all "arguments"
 fragments per index is byte-identical to the arguments string produced by the
 end-of-stream parser given the same tool schema, so the assembled tool call is
-unchanged. Malformed model output is handled the way the end-of-stream regexes
+unchanged. For Qwen, malformed output is handled the way the end-of-stream regexes
 read it (stray close tags and parameters outside a function block are dropped,
 a nested function open belongs to the outer call). Fragments cannot be
 retracted, so three inputs diverge on purpose and are reported by verify():
@@ -55,9 +56,9 @@ from typing import Optional
 from uuid import uuid4
 
 from loguru import logger
-from endpoints.OAI.utils.toolcall_formats import qwen3_coder
+from endpoints.OAI.utils.toolcall_formats import mistral, qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.common import coerce_param_value
-from endpoints.OAI.utils.tools import canonical_format_name
+from endpoints.OAI.utils.tools import canonical_format_name, parse_toolcalls
 
 # First characters whose stripped value may still json.loads() to something
 # other than the exact input string, per coerce_param_value(). Such values
@@ -94,10 +95,10 @@ def _esc(text: str) -> str:
 
 class ToolCallDeltaEmitter:
     """
-    Assembles OpenAI tool_calls deltas from format-independent events. A format
-    tokenizer calls open_call / open_param / value_text / close_param /
-    close_call with the frame's delta list; each call appends the deltas that
-    are ready. emitted is True once any fragment was produced.
+    Assembles OpenAI tool_calls deltas from format-independent events.
+    Between open_call and close_call, a tokenizer supplies either parameters
+    (open_param / value_text / close_param) or serialized JSON (argument_text).
+    Each event appends ready deltas to the frame's list.
     """
 
     def __init__(self, param_types: Optional[dict] = None):
@@ -176,8 +177,13 @@ class ToolCallDeltaEmitter:
             },
         )
 
+    def argument_text(self, text: str, deltas: list):
+        """Append a fragment of already serialized argument JSON."""
+        if text:
+            self._emit(deltas, self._arg_fragment(text))
+
     def close_call(self, deltas: list):
-        self._emit(deltas, self._arg_fragment("}"))
+        self.argument_text("}", deltas)
         self._in_call = False
 
     def open_param(self, key: str, deltas: list):
@@ -285,14 +291,14 @@ class ToolCallDeltaEmitter:
                 )
             else:
                 # The common cause in practice: generation was cut off inside a
-                # call, and the end-of-stream regex drops a function block that
+                # call, and the end-of-stream parser drops a call that
                 # never closes. Say so, because the fragments were already sent.
                 hint = ""
                 if len(mine) > len(theirs):
                     hint = (
                         " (more calls streamed than parsed: the last call was "
                         "probably truncated, and the end-of-stream parser drops "
-                        "a function block without a closing tag)"
+                        "incomplete calls)"
                     )
                 logger.error(
                     f"Tool-call delta stream differs from end-of-stream parse for {label}{hint}"
@@ -464,9 +470,136 @@ class QwenToolCallDeltaStreamer:
         self.emitter.verify(authoritative, label)
 
 
+_STRING_RUN = re.compile(r'[^"\\]+')
+_HIGH_SURROGATE = re.compile(r"\\u[dD][89aAbB]")
+_LITERAL_END = re.compile(r"[\s,}\]]")
+
+
+class MistralToolCallDeltaStreamer:
+    """Tokenize [TOOL_CALLS]name[ARGS]{...} calls, which have no closing tag.
+
+    Match json.dumps(json.loads(args), ensure_ascii=False) incrementally.
+    Ordinary string text can pass through immediately. Only incomplete escapes
+    and scalar tokens need to wait for more input inside an argument object.
+    """
+
+    def __init__(self, param_types: Optional[dict] = None):
+        self.emitter = ToolCallDeltaEmitter()
+        self._buf = ""
+        self._depth = 0
+        self._in_string = False
+
+    @property
+    def emitted(self) -> bool:
+        return self.emitter.emitted
+
+    @property
+    def names(self) -> list[str]:
+        return list(self.emitter._names)
+
+    def feed(self, text: str) -> list:
+        buf = self._buf + text
+        deltas: list = []
+        marker = mistral.TOOLCALL_START
+
+        # As in the final parser, a new marker starts a fresh call even
+        # after malformed JSON. Hold a possible marker prefix across feeds.
+        cut = buf.rfind(marker[0], 1 - len(marker))
+        if cut < 0 or not marker.startswith(buf[cut:]):
+            cut = len(buf)
+        chunks = buf[:cut].split(marker)
+        # Only the first chunk can continue a previous call.
+        self._buf = self._arguments(chunks[0], deltas) if self._depth else ""
+        for chunk in chunks[1:]:
+            header = mistral.TOOLCALL_HEADER.match(chunk)
+            if not header:
+                self._depth = 0
+                self._buf = marker + chunk
+                continue
+            self.emitter.open_call(header[1], deltas)
+            self._depth = 1
+            self._in_string = False
+            self._buf = self._arguments(chunk[header.end() :], deltas)
+        self._buf += buf[cut:]
+        return deltas
+
+    def _arguments(self, buf: str, deltas: list) -> str:
+        """Emit the stable JSON prefix and retain only an unfinished token."""
+        parts: list[str] = []
+        try:
+            pos = self._read_json(buf, parts)
+        except ValueError:
+            # A malformed escape or literal invalidates this call. Wait for
+            # the next marker without closing it. verify() reports the mismatch.
+            self._depth = 0
+            return ""
+        finally:
+            self.emitter.argument_text("".join(parts), deltas)
+
+        if not self._depth:
+            self.emitter.close_call(deltas)
+            return ""
+        return buf[pos:]
+
+    def _read_json(self, buf: str, parts: list[str]) -> int:
+        """Normalize complete tokens, stopping at the outer closing brace."""
+        pos = 0
+        while pos < len(buf):
+            ch = buf[pos]
+            if ch == '"':
+                self._in_string = not self._in_string
+                parts.append(ch)
+            elif self._in_string:
+                run = _STRING_RUN.match(buf, pos)
+                if run:
+                    parts.append(run[0])
+                    pos = run.end()
+                    continue
+
+                # Decode a whole escape before re-escaping it. A UTF-16
+                # surrogate pair must reach json.loads together.
+                end = pos + (6 if buf.startswith("\\u", pos) else 2)
+                if _HIGH_SURROGATE.match(buf, pos):
+                    end += 6
+                if end > len(buf):
+                    break
+                decoded = json.loads('"' + buf[pos:end] + '"')
+                decoded.encode("utf-8")  # keep unpaired surrogates out of the SSE frame
+                parts.append(_esc(decoded))
+                pos = end
+                continue
+            elif ch == "{":
+                self._depth += 1
+                parts.append(ch)
+            elif ch == "}":
+                self._depth -= 1
+                if not self._depth:
+                    break
+                parts.append(ch)
+            elif ch in "[]":
+                parts.append(ch)
+            elif ch in ",:":
+                parts.append(ch + " ")
+            elif not ch.isspace():
+                # Even a valid number can still acquire a decimal or exponent.
+                delimiter = _LITERAL_END.search(buf, pos)
+                if not delimiter:
+                    break
+                parts.append(json.dumps(json.loads(buf[pos : delimiter.start()])))
+                pos = delimiter.start()
+                continue
+            pos += 1
+
+        return pos
+
+    def verify(self, full_tool: str, label: str):
+        self.emitter.verify(parse_toolcalls(full_tool, "mistral"), label)
+
+
 # Formats with an incremental streamer, by canonical format name
 DELTA_STREAMERS = {
     "qwen3_coder": QwenToolCallDeltaStreamer,
+    "mistral": MistralToolCallDeltaStreamer,
 }
 
 

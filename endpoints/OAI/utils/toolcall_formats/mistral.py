@@ -32,9 +32,9 @@ DETECT = FormatSignature(
     reasoning_tags=("[THINK]", "[/THINK]"),
 )
 
-_TOOLCALL_HEADER = re.compile(
-    r"\[TOOL_CALLS]\s*([^\s\[]+?)\s*(?:\[CALL_ID]\s*([^\s\[]+?)\s*)?\[ARGS]\s*", re.DOTALL
-)
+_PREFIX = r"\s*([^\s\[]+?)\s*(?:\[CALL_ID]\s*([^\s\[]+?)\s*)?\[ARGS]\s*"
+TOOLCALL_HEADER = re.compile(_PREFIX + r"\{", re.DOTALL)
+_TOOLCALL_HEADER = re.compile(re.escape(TOOLCALL_START) + _PREFIX, re.DOTALL)
 _JSON_DECODER = json.JSONDecoder()
 
 

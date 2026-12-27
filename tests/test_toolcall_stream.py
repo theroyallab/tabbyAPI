@@ -1,10 +1,10 @@
 """
 Byte-identity tests for the incremental tool_calls delta streamer: the
 concatenated "arguments" fragments per tool call must equal the arguments
-string produced by the authoritative end-of-stream qwen3_coder parse, for
+string produced by the authoritative end-of-stream parse, for
 every chunking of the incoming text.
 
-Tag literals are assembled from chr() so this file (and any transport
+Qwen tag literals are assembled from chr() so this file (and any transport
 inspecting it) never contains raw template tags.
 """
 
@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from endpoints.OAI.utils import toolcall_stream as tcs
 from endpoints.OAI.utils.stream_parser import TOOL, TagStreamParser
-from endpoints.OAI.utils.toolcall_formats import qwen3_coder
+from endpoints.OAI.utils.toolcall_formats import mistral, qwen3_coder
 from endpoints.OAI.utils.toolcall_stream import (
     QwenToolCallDeltaStreamer,
     _is_streamable,
@@ -183,6 +183,70 @@ class ToolCallContractMixin:
             self.assertEqual(len(concat), len(expected))
             for i, (_, args) in enumerate(expected):
                 self.assertEqual(json.loads(concat[i]), json.loads(args))
+
+
+class MistralToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase):
+    def test_parallel_calls_at_every_split(self):
+        text = (
+            ' [TOOL_CALLS]  write-file \n[ARGS] \t{ "text" : '
+            r'"  } \" \\ \/ \n \u0009 \u4f60\ud83d\ude80 [ARGS]  ",'
+            r'"\u0061":[true,false,null,-0,1.20e+3,{"x":1e-5}]}'
+            "\n[TOOL_CALLS]done[ARGS]{}"
+        )
+        expected = [(c.function.name, c.function.arguments) for c in mistral.parse_toolcalls(text)]
+        self.assertEqual(len(expected), 2)
+        self.assertTrue(supports_delta_streaming("mistral"))
+        self.assertFalse(supports_delta_streaming("mistral_old"))
+        for split in range(len(text) + 1):
+            with self.subTest(split=split):
+                streamer = tcs.make_delta_streamer("mistral")
+                frames = [streamer.feed(text[:split]), streamer.feed(text[split:])]
+                self.assert_frame_contract(frames, expected)
+                self.assertEqual(streamer.names, [name for name, _ in expected])
+                self.assertEqual(
+                    [d["function"]["name"] for f in frames for d in f if "id" in d],
+                    streamer.names,
+                )
+
+    def test_streams_inside_unfinished_string(self):
+        streamer = tcs.make_delta_streamer("mistral")
+        first = streamer.feed('[TOOL_CALLS]write[ARGS]{"text":"first')
+        self.assertEqual(first[0]["function"]["arguments"], '{"text": "first')
+        more = streamer.feed(" line")
+        self.assertEqual(more, [{"index": 0, "function": {"arguments": " line"}}])
+        self.assertEqual(streamer.feed('"}')[0]["function"]["arguments"], '"}')
+
+    def test_verify_reports_truncation(self):
+        text = '[TOOL_CALLS]write[ARGS]{"text":"partial'
+        streamer = tcs.make_delta_streamer("mistral")
+        streamer.feed(text)
+        with patch.object(tcs.logger, "error") as error:
+            streamer.verify(text, "req")
+        self.assertIn("truncated", error.call_args.args[0])
+
+    def test_verify_uses_mistral_parse(self):
+        text = '[TOOL_CALLS]count[ARGS]{"n":1e2}'
+        streamer = tcs.make_delta_streamer("mistral")
+        streamer.feed(text)
+        with patch.object(tcs.logger, "error") as error:
+            streamer.verify(text, "req")
+            error.assert_not_called()
+            streamer.verify(text.replace("1e2", "200"), "req")
+        error.assert_called_once()
+        self.assertIn("differs from end-of-stream parse", error.call_args.args[0])
+
+    def test_malformed_call_does_not_consume_the_next_call(self):
+        for invalid in [r'{"x":"\q"}', '{"x":bogus}', '{"x":"cut short']:
+            with self.subTest(invalid=invalid):
+                text = "[TOOL_CALLS]bad[ARGS]" + invalid + "[TOOL_CALLS]done[ARGS]{}"
+                streamer = tcs.make_delta_streamer("mistral")
+                frames = [streamer.feed(ch) for ch in text]
+                self.assertEqual(streamer.names, ["bad", "done"])
+                self.assert_frame_shape(frames)
+                args = "".join(
+                    d["function"]["arguments"] for frame in frames for d in frame if d["index"] == 1
+                )
+                self.assertEqual(args, "{}")
 
 
 class QwenToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase):
