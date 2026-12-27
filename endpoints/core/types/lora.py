@@ -41,3 +41,26 @@ class LoraLoadResponse(BaseModel):
 
     success: List[str] = Field(default_factory=list)
     failure: List[str] = Field(default_factory=list)
+
+
+class LoraUnloadRequest(BaseModel):
+    """Optional options for unloading LoRAs."""
+
+    skip_queue: bool = False
+
+
+class LlamaLoraAdapter(BaseModel):
+    """llama-server compatible LoRA adapter entry for /lora-adapters."""
+
+    id: int
+    path: str
+    scale: float = 0.0
+
+
+class LlamaLoraAdapterUpdate(BaseModel):
+    """llama-server compatible LoRA adapter update entry for POST /lora-adapters."""
+
+    id: Optional[int] = None
+    path: Optional[str] = None
+    name: Optional[str] = None
+    scale: float = 1.0

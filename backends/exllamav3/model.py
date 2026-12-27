@@ -3,6 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import gc
 import inspect
+import os
 import pathlib
 import re
 import time
@@ -16,6 +17,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Tuple,
 )
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.model.lora import LoRA
@@ -345,6 +347,8 @@ class ExllamaV3Container:
         self.active_job_ids = {}
         self.job_phases = {}
         self.loras = []
+        self.initial_loras = []
+        self.lora_dir = None
         self.load_lock = asyncio.Lock()
         self.load_condition = asyncio.Condition()
         self.autosplit_reserve = [96 / 1024]
@@ -752,6 +756,12 @@ class ExllamaV3Container:
 
         # Warm up kernels and graphs after loading, sized from the settings above
         self.warmup_enabled = unwrap(kwargs.get("warmup"), False)
+
+        # Optional LoRAs to attach once weights are loaded, before warmup and
+        # generator creation
+        self.initial_loras = list(unwrap(kwargs.get("loras"), []))
+        lora_dir = kwargs.get("lora_dir")
+        self.lora_dir = pathlib.Path(lora_dir) if lora_dir else pathlib.Path(config.lora.lora_dir)
 
         # Template setup
         self.prompt_template = await find_prompt_template(
@@ -1250,20 +1260,114 @@ class ExllamaV3Container:
                 "Immediately terminating all jobs. Clients will have their requests cancelled.\n"
             )
 
-            for job in self.active_job_ids.values():
+            for job in list(self.active_job_ids.values()):
                 if job:
                     await job.cancel()
 
         while len(self.active_job_ids) > 0:
             await asyncio.sleep(0.01)
 
+    @staticmethod
+    def _resolve_lora_path(lora_directory: pathlib.Path, name: str) -> Optional[pathlib.Path]:
+        """
+        Resolve a LoRA folder name relative to lora_directory, rejecting
+        absolute paths or '..' segments that escape the directory.
+        """
+
+        if not isinstance(name, str) or not name.strip():
+            return None
+        if pathlib.Path(name).is_absolute():
+            return None
+
+        root = pathlib.Path(os.path.abspath(os.path.normpath(lora_directory)))
+        candidate = pathlib.Path(os.path.abspath(os.path.normpath(root / name)))
+        if candidate == root or not candidate.is_relative_to(root):
+            return None
+
+        return candidate
+
+    def _check_lora_compatibility(self) -> Optional[str]:
+        """Return an error reason if this container cannot load LoRAs, else None."""
+
+        if self.use_tp:
+            return (
+                "LoRAs can't be loaded with tensor parallelism: ExLlamaV3 doesn't apply "
+                "them to tensor-parallel sliced layers, so they would have no effect."
+            )
+
+        if self.disk_cache_kwargs:
+            return (
+                "LoRAs can't be loaded with the disk cache enabled: its fingerprint doesn't "
+                "cover runtime adapters, so base model and adapter K/V pages would be mixed. "
+                "Unset disk_cache_dir to use LoRAs."
+            )
+
+        return None
+
+    async def _attach_loras(
+        self, lora_directory: pathlib.Path, loras: List[dict]
+    ) -> Tuple[List[str], List[str]]:
+        """
+        Attach each LoRA in `loras` onto self.model. Caller must hold load_lock.
+        """
+
+        success: List[str] = []
+        failure: List[str] = []
+
+        for lora in loras:
+            name = lora.get("name") if isinstance(lora, dict) else getattr(lora, "name", None)
+            if not name:
+                logger.warning(
+                    "One of your loras does not have a name. "
+                    "Please check your config.yml! Skipping lora load."
+                )
+                continue
+
+            adapter_path = self._resolve_lora_path(lora_directory, name)
+            if adapter_path is None:
+                logger.error(f"Lora path {name!r} escapes the lora directory; skipping.")
+                failure.append(name)
+                continue
+
+            raw_scaling = (
+                lora.get("scaling") if isinstance(lora, dict) else getattr(lora, "scaling", None)
+            )
+            scaling = unwrap(raw_scaling, 1.0)
+            logger.info(f"Adding lora: {name} at scaling {scaling}")
+
+            try:
+                # Reads and applies the weights, off the event loop
+                adapter = await asyncio.to_thread(
+                    LoRA.from_directory, self.model, str(adapter_path), scaling
+                )
+            except Exception as exc:
+                logger.error(f"Failed to load lora {name}: {exc}")
+                failure.append(name)
+                continue
+
+            if not adapter.target_modules:
+                adapter.unload()
+                logger.error(
+                    f"Lora {name} matched no layers of this model. "
+                    "Is it an adapter for a different base model?"
+                )
+                failure.append(name)
+                continue
+
+            self.loras.append(LoadedLora(name=name, scaling=scaling, lora=adapter))
+            success.append(name)
+            logger.info(f"Lora successfully added: {name}")
+
+        return success, failure
+
     async def load_loras(self, lora_directory: pathlib.Path, **kwargs) -> Dict[str, List[str]]:
         """
-        Loads LoRA adapters onto the model and rebuilds the generator.
+        Atomically replaces active LoRA adapters on the model and rebuilds the generator.
 
-        Waits for running jobs (or cancels them with skip_wait) first. The
-        adapters are applied in place on the model's layers, so this holds the
-        load lock until the new generator is ready.
+        Waits for running jobs (or cancels them with skip_wait) first. Existing
+        adapters are unloaded and new ones are applied under a single load_lock
+        acquisition, so no request runs against a half-switched state and the
+        generator (and its prompt cache) is rebuilt at most once.
 
         Args:
             lora_directory: Directory holding one PEFT adapter folder per lora.
@@ -1275,25 +1379,23 @@ class ExllamaV3Container:
         """
 
         loras = unwrap(kwargs.get("loras"), [])
-        names = [lora.get("name") for lora in loras if lora.get("name")]
-
-        if self.use_tp:
-            logger.error(
-                "LoRAs can't be loaded with tensor parallelism: ExLlamaV3 doesn't apply "
-                "them to tensor-parallel sliced layers, so they would have no effect."
+        names = [
+            name
+            for lora in loras
+            if (
+                name := (
+                    lora.get("name") if isinstance(lora, dict) else getattr(lora, "name", None)
+                )
             )
+        ]
+
+        incompatible = self._check_lora_compatibility()
+        if incompatible:
+            logger.error(incompatible)
             return {"success": [], "failure": names}
 
-        if self.disk_cache_kwargs:
-            logger.error(
-                "LoRAs can't be loaded with the disk cache enabled: its fingerprint doesn't "
-                "cover runtime adapters, so base model and adapter K/V pages would be mixed. "
-                "Unset disk_cache_dir to use LoRAs."
-            )
-            return {"success": [], "failure": names}
-
-        success = []
-        failure = []
+        success: List[str] = []
+        failure: List[str] = []
 
         try:
             await self.load_lock.acquire()
@@ -1301,44 +1403,17 @@ class ExllamaV3Container:
             # Wait for existing generation jobs to finish
             await self.wait_for_jobs(kwargs.get("skip_wait"))
 
-            for lora in loras:
-                name = lora.get("name")
-                if not name:
-                    logger.warning(
-                        "One of your loras does not have a name. "
-                        "Please check your config.yml! Skipping lora load."
-                    )
-                    continue
+            had_loras = bool(self.loras)
+            if had_loras:
+                for loaded in self.loras:
+                    loaded.lora.unload()
+                self.loras = []
 
-                scaling = unwrap(lora.get("scaling"), 1.0)
-                logger.info(f"Adding lora: {name} at scaling {scaling}")
-
-                try:
-                    # Reads and applies the weights, off the event loop
-                    adapter = await asyncio.to_thread(
-                        LoRA.from_directory, self.model, str(lora_directory / name), scaling
-                    )
-                except Exception as exc:
-                    logger.error(f"Failed to load lora {name}: {exc}")
-                    failure.append(name)
-                    continue
-
-                if not adapter.target_modules:
-                    adapter.unload()
-                    logger.error(
-                        f"Lora {name} matched no layers of this model. "
-                        "Is it an adapter for a different base model?"
-                    )
-                    failure.append(name)
-                    continue
-
-                self.loras.append(LoadedLora(name=name, scaling=scaling, lora=adapter))
-                success.append(name)
-                logger.info(f"Lora successfully added: {name}")
+            success, failure = await self._attach_loras(lora_directory, loras)
 
             # The weights changed under the prompt cache: its pages and recurrent
             # checkpoints would be reused for prompts they no longer match
-            if success:
+            if success or had_loras:
                 await self.create_generator(lock_held=True)
         finally:
             self.load_lock.release()
@@ -1375,6 +1450,17 @@ class ExllamaV3Container:
             generator = self.load_model_sync(progress_callback)
             async for value in iterate_in_threadpool(generator):
                 yield value
+
+            # Attach startup / per-load LoRAs before warmup and generator creation
+            # so warmup captures the adapted graphs and the generator is built once
+            initial_loras = getattr(self, "initial_loras", None)
+            if initial_loras:
+                incompatible = self._check_lora_compatibility()
+                if incompatible:
+                    logger.error(incompatible)
+                else:
+                    lora_dir = getattr(self, "lora_dir", None) or pathlib.Path(config.lora.lora_dir)
+                    await self._attach_loras(lora_dir.resolve(), initial_loras)
 
             # Warm up before the generator attaches to the cache: the passes
             # write into its leading pages and borrow recurrent-state slots

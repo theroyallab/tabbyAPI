@@ -276,9 +276,10 @@ SOURCE_USE_AS_DEFAULT = "use_as_default"
 # Load request fields that aren't settings of the model itself
 NON_SETTING_FIELDS = {"model_name", "draft_model", "skip_queue", "inherit_defaults"}
 
-# Load options a form leaves out: backend has a single choice for now. A value
-# set for one still applies; a form passes it through unchanged
-LOAD_OPTIONS_HIDDEN = {"backend"}
+# Load options a form leaves out: backend has a single choice for now, and
+# loras has its own panel on the status page. A value set for one still
+# applies; a form passes it through unchanged
+LOAD_OPTIONS_HIDDEN = {"backend", "loras"}
 
 # The load options in the order a form shows them. Every option a load request
 # can set, other than the hidden ones, is in one group (tests/test_status_page.py

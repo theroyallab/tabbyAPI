@@ -42,6 +42,23 @@
         <div id="model-info" class="model-info"></div>
       </div>
 
+      <div class="card" id="lora-card">
+        <div class="section-head">
+          <h2>LoRAs</h2>
+          <div class="lora-actions">
+            <button id="unload-loras" class="small-button" type="button" disabled>Unload</button>
+            <button id="refresh-loras" class="icon-button small" type="button" aria-label="Refresh LoRA list" title="Refresh">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="lora-list" class="lora-list"></div>
+        <div class="lora-footer">
+          <button id="apply-loras" class="small-button primary" type="button" disabled>Apply</button>
+          <p id="lora-message" class="hint"></p>
+        </div>
+      </div>
+
       <div class="card">
         <div class="section-head">
           <h2>Models</h2>

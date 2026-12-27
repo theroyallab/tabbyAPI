@@ -92,18 +92,19 @@ async def entrypoint_async():
         model_path = pathlib.Path(config.model.model_dir)
         model_path = model_path / model_name
 
+        lora_kwargs = {"lora_dir": config.lora.lora_dir}
+        if config.lora.loras:
+            lora_kwargs["loras"] = [
+                lora.model_dump(exclude_none=True) for lora in config.lora.loras
+            ]
+
         # TODO: remove model_dump()
         await model.load_model(
             model_path.resolve(),
             **config.model.model_dump(exclude_none=True),
             draft_model=config.draft_model.model_dump(exclude_none=True),
+            **lora_kwargs,
         )
-
-        # Load loras after loading the model
-        if config.lora.loras:
-            lora_dir = pathlib.Path(config.lora.lora_dir)
-            # TODO: remove model_dump()
-            await model.container.load_loras(lora_dir.resolve(), **config.lora.model_dump())
 
     # If an initial embedding model name is specified, create a separate container
     # and load the model

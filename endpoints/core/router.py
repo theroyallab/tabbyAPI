@@ -1,9 +1,10 @@
 import asyncio
+import math
 import os
 import pathlib
-from typing import Optional
+from typing import Annotated, List, Optional
 from common.multimodal import MultimodalEmbeddingWrapper
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -28,7 +29,14 @@ from common.metrics import MetricsManager
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
 from endpoints.core.types.auth import AuthPermissionResponse
 from endpoints.core.types.download import DownloadRequest, DownloadResponse
-from endpoints.core.types.lora import LoraList, LoraLoadRequest, LoraLoadResponse
+from endpoints.core.types.lora import (
+    LlamaLoraAdapter,
+    LlamaLoraAdapterUpdate,
+    LoraList,
+    LoraLoadRequest,
+    LoraLoadResponse,
+    LoraUnloadRequest,
+)
 from endpoints.core.types.model import (
     EmbeddingModelLoadRequest,
     LoadOptionsParseRequest,
@@ -61,7 +69,11 @@ from endpoints.core.types.token import (
     TokenEncodeRequest,
     TokenEncodeResponse,
 )
-from endpoints.core.utils.lora import get_active_loras, get_lora_list
+from endpoints.core.utils.lora import (
+    get_active_loras,
+    get_llama_lora_adapters,
+    get_lora_list,
+)
 from endpoints.core.utils.model import (
     get_current_model,
     get_current_model_list,
@@ -377,9 +389,13 @@ async def server_status(request: Request) -> StatusResponse:
     snapshot = status_display.snapshot()
     snapshot["job_text"] = job_text_enabled()
     container = model.container
-    snapshot["model"] = (
-        str(container.model_dir) if container and getattr(container, "loaded", False) else None
-    )
+    is_loaded = bool(container and getattr(container, "loaded", False))
+    snapshot["model"] = str(container.model_dir) if is_loaded else None
+    get_loras = getattr(container, "get_loras", None) if is_loaded else None
+    snapshot["loras"] = [
+        {"name": lora.name, "scaling": lora.scaling}
+        for lora in (get_loras() if callable(get_loras) else [])
+    ]
     info = package_version_info("exllamav3")
     snapshot["backend"] = {"name": "exllamav3", **info} if info else None
     if get_key_permission(request) != "admin":
@@ -533,10 +549,96 @@ async def load_lora(data: LoraLoadRequest) -> LoraLoadResponse:
     "/v1/lora/unload",
     dependencies=[Depends(check_admin_key), Depends(check_model_container)],
 )
-async def unload_loras():
+async def unload_loras(data: Annotated[Optional[LoraUnloadRequest], Body()] = None):
     """Unloads the currently loaded loras."""
 
-    await model.unload_loras()
+    await model.unload_loras(skip_wait=data.skip_queue if data else False)
+
+
+# llama-server compatible LoRA adapter endpoints
+@router.get("/lora-adapters", dependencies=[Depends(check_api_key)])
+async def llama_list_lora_adapters(request: Request) -> List[LlamaLoraAdapter]:
+    """
+    Lists LoRA adapters in llama-server's `/lora-adapters` shape.
+
+    Admin keys see all discovered PEFT adapters in `lora_dir` (active adapters
+    at their current scale, inactive adapters at 0.0). Non-admin keys see only
+    currently active adapters.
+    """
+
+    lora_path = pathlib.Path(config.lora.lora_dir)
+    include_available = get_key_permission(request) == "admin"
+    return get_llama_lora_adapters(lora_path.resolve(), include_available=include_available)
+
+
+@router.post(
+    "/lora-adapters",
+    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
+)
+async def llama_set_lora_adapters(
+    data: List[LlamaLoraAdapterUpdate],
+) -> List[LlamaLoraAdapter]:
+    """
+    Sets active LoRA adapters and scales in llama-server's `/lora-adapters`
+    shape. Adapters omitted or given scale 0.0 are disabled; active adapters
+    are applied globally to the loaded model.
+    """
+
+    lora_dir = pathlib.Path(config.lora.lora_dir)
+    catalog = get_llama_lora_adapters(lora_dir.resolve(), include_available=True)
+    by_id = {entry.id: entry.path for entry in catalog}
+
+    desired: dict[str, float] = {}
+    for item in data:
+        if not math.isfinite(item.scale):
+            error_message = handle_request_error(
+                "LoRA adapter scale must be a finite number.",
+                exc_info=False,
+            ).error.message
+            raise HTTPException(400, error_message)
+
+        adapter_name = item.path or item.name
+        if not adapter_name:
+            if item.id is None:
+                error_message = handle_request_error(
+                    "Each LoRA adapter entry must specify an id or path.",
+                    exc_info=False,
+                ).error.message
+                raise HTTPException(400, error_message)
+            adapter_name = by_id.get(item.id)
+            if adapter_name is None:
+                error_message = handle_request_error(
+                    f"Unknown LoRA adapter id: {item.id}.",
+                    exc_info=False,
+                ).error.message
+                raise HTTPException(400, error_message)
+
+        if item.scale == 0.0:
+            desired.pop(adapter_name, None)
+        else:
+            desired[adapter_name] = float(item.scale)
+
+    if not desired:
+        await model.unload_loras()
+    else:
+        if not lora_dir.exists():
+            error_message = handle_request_error(
+                "A parent lora directory does not exist for load. Check your config.yml?",
+                exc_info=False,
+            ).error.message
+            raise HTTPException(400, error_message)
+
+        loras = [{"name": name, "scaling": scale} for name, scale in desired.items()]
+        load_result = await model.load_loras(lora_dir, loras=loras)
+        failures = unwrap(load_result.get("failure"), [])
+        if failures:
+            error_message = handle_request_error(
+                f"Failed to load LoRA adapter(s): {', '.join(failures)}.",
+                exc_info=False,
+            ).error.message
+            raise HTTPException(400, error_message)
+
+    return get_llama_lora_adapters(lora_dir.resolve(), include_available=True)
 
 
 @router.get("/v1/model/embedding/list", dependencies=[Depends(check_api_key)])

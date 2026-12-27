@@ -49,6 +49,14 @@ const state = {
   status: null,
   // The loaded model's path as the last status poll reported it; undefined before the first poll
   statusModel: undefined,
+  // Serialized active LoRAs from the last poll, to notice external switches
+  statusLoras: null,
+  // Available PEFT adapters (from /v1/loras) and currently active ones
+  loras: [],
+  activeLoras: [],
+  // Local checkbox/scale selections keyed by adapter name
+  loraDraft: new Map(),
+  loraBusy: false,
   // Throughput samples, {t, gen, prefill} in tokens per second
   history: [],
   lastCounters: null,
@@ -169,6 +177,7 @@ function renderModelInfo() {
     return;
   }
 
+  const activeLoras = getActiveLoras();
   const p = model.parameters || {};
   const rows = [
     ["Context", p.max_seq_len?.toLocaleString()],
@@ -178,12 +187,216 @@ function renderModelInfo() {
     ["Template", p.prompt_template],
     ["Vision", p.use_vision ? "yes" : null],
     ["Draft", p.draft?.id],
+    ["LoRAs", activeLoras.length ? activeLoras.map((l) => `${l.name} (${l.scaling ?? 1})`).join(", ") : null],
   ].filter(([, v]) => v !== undefined && v !== null && v !== "");
 
   info.replaceChildren(
     el("div", { class: "name" }, el("span", { class: "dot ok" }), state.loadedName || model.id),
     el("dl", {}, rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))])),
   );
+}
+
+// ---------------------------------------------------------------------------
+// LoRAs
+
+function getActiveLoras() {
+  if (Array.isArray(state.status?.loras)) return state.status.loras;
+  return state.activeLoras || [];
+}
+
+function setLoraMessage(text, isError = false) {
+  const message = $("lora-message");
+  if (!message) return;
+  message.textContent = text || "";
+  message.classList.toggle("error", isError);
+}
+
+function syncLoraDraftFromActive() {
+  const active = getActiveLoras();
+  const activeMap = new Map(active.map((l) => [l.name, l.scaling ?? 1.0]));
+  const next = new Map();
+  const names = new Set([...state.loras, ...activeMap.keys()]);
+  for (const name of names) {
+    const isActive = activeMap.has(name);
+    const prev = state.loraDraft.get(name);
+    next.set(name, {
+      checked: isActive,
+      scaling: isActive ? activeMap.get(name) : (prev?.scaling ?? 1.0),
+    });
+  }
+  state.loraDraft = next;
+}
+
+function renderLoraCard() {
+  const list = $("lora-list");
+  if (!list) return;
+  const admin = state.permission === "admin";
+  const hasModel = !!state.currentModel && !state.loading;
+  const active = getActiveLoras();
+  const activeMap = new Map(active.map((l) => [l.name, l.scaling ?? 1.0]));
+
+  const names = [...new Set([...state.loras, ...activeMap.keys()])].sort((a, b) => a.localeCompare(b));
+  for (const name of names) {
+    if (!state.loraDraft.has(name)) {
+      state.loraDraft.set(name, {
+        checked: activeMap.has(name),
+        scaling: activeMap.get(name) ?? 1.0,
+      });
+    }
+  }
+
+  function updateLoraButtons() {
+    $("unload-loras").disabled = !admin || !hasModel || state.loraBusy || !active.length;
+    const selected = [...state.loraDraft.entries()]
+      .filter(([n, v]) => names.includes(n) && v.checked)
+      .map(([n, v]) => [n, Number(v.scaling)]);
+    let changed = selected.length !== active.length;
+    if (!changed) {
+      for (const [n, s] of selected) {
+        if (!activeMap.has(n) || Number(activeMap.get(n)) !== s) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    $("apply-loras").disabled = !admin || !hasModel || state.loraBusy || !names.length || !changed;
+  }
+  updateLoraButtons();
+
+  list.replaceChildren();
+  if (!names.length) {
+    list.append(el("p", { class: "muted empty" }, "No LoRA adapters found in the lora directory."));
+    return;
+  }
+
+  for (const name of names) {
+    const entry = state.loraDraft.get(name);
+    const isActive = activeMap.has(name);
+    const check = el("input", {
+      type: "checkbox",
+      checked: entry.checked,
+      disabled: !hasModel || state.loraBusy,
+      "aria-label": `Enable ${name}`,
+    });
+    check.addEventListener("change", () => {
+      entry.checked = check.checked;
+      updateLoraButtons();
+    });
+
+    const scale = el("input", {
+      type: "number",
+      class: "lora-scale",
+      value: String(entry.scaling),
+      step: "0.05",
+      title: "LoRA scaling factor",
+      "aria-label": `Scaling for ${name}`,
+      disabled: !hasModel || state.loraBusy,
+    });
+    scale.addEventListener("input", () => {
+      const parsed = Number(scale.value);
+      if (scale.value.trim() !== "" && Number.isFinite(parsed)) {
+        entry.scaling = parsed;
+        updateLoraButtons();
+      }
+    });
+    scale.addEventListener("change", () => {
+      const parsed = Number(scale.value);
+      if (scale.value.trim() !== "" && Number.isFinite(parsed)) {
+        entry.scaling = parsed;
+      } else {
+        scale.value = String(entry.scaling);
+      }
+      updateLoraButtons();
+    });
+
+    list.append(
+      el(
+        "div",
+        { class: "lora-row" + (isActive ? " active" : "") },
+        el(
+          "label",
+          { class: "lora-name", title: name },
+          check,
+          el("span", { class: "dot" + (isActive ? " ok" : "") }),
+          el("span", { class: "lora-label" }, name),
+        ),
+        scale,
+      ),
+    );
+  }
+}
+
+async function refreshLoras() {
+  if (state.permission !== "admin") return;
+  try {
+    const data = await (await api("/v1/loras")).json();
+    state.loras = (data.data || []).map((l) => l.id).sort((a, b) => a.localeCompare(b));
+  } catch (e) {
+    state.loras = [];
+    setLoraMessage(e.message, true);
+  }
+  if (state.currentModel) {
+    try {
+      const activeData = await (await api("/v1/lora")).json();
+      state.activeLoras = (activeData.data || []).map((l) => ({ name: l.id, scaling: l.scaling ?? 1.0 }));
+    } catch {
+      state.activeLoras = [];
+    }
+  } else {
+    state.activeLoras = [];
+  }
+  syncLoraDraftFromActive();
+  renderModelInfo();
+  renderLoraCard();
+}
+
+async function applyLoras() {
+  if (!state.currentModel || state.loading || state.loraBusy) return;
+  const selected = [...state.loraDraft.entries()]
+    .filter(([, v]) => v.checked)
+    .map(([name, v]) => ({ name, scaling: Number(v.scaling) }));
+
+  state.loraBusy = true;
+  setLoraMessage(selected.length ? "Applying LoRAs…" : "Unloading LoRAs…");
+  renderLoraCard();
+
+  try {
+    if (!selected.length) {
+      await api("/v1/lora/unload", { method: "POST" });
+      setLoraMessage("LoRAs unloaded.");
+    } else {
+      const res = await (await api("/v1/lora/load", { method: "POST", body: { loras: selected } })).json();
+      const failed = res.failure || [];
+      if (failed.length) {
+        setLoraMessage(`Failed to load: ${failed.join(", ")}`, true);
+      } else {
+        setLoraMessage(`Applied ${(res.success || []).length} LoRA(s).`);
+      }
+    }
+  } catch (e) {
+    setLoraMessage(e.message, true);
+  } finally {
+    state.loraBusy = false;
+    await refreshLoras();
+    poll();
+  }
+}
+
+async function unloadLoras() {
+  if (!state.currentModel || state.loading || state.loraBusy) return;
+  state.loraBusy = true;
+  setLoraMessage("Unloading LoRAs…");
+  renderLoraCard();
+  try {
+    await api("/v1/lora/unload", { method: "POST" });
+    setLoraMessage("LoRAs unloaded.");
+  } catch (e) {
+    setLoraMessage(e.message, true);
+  } finally {
+    state.loraBusy = false;
+    await refreshLoras();
+    poll();
+  }
 }
 
 function renderModelList() {
@@ -296,6 +509,7 @@ async function refreshModels() {
 
   renderModelInfo();
   renderModelList();
+  await refreshLoras();
   syncOptions();
 }
 
@@ -996,7 +1210,19 @@ async function poll() {
       if (state.statusModel !== undefined && data.model !== state.statusModel && !state.loading) refreshModels();
       state.statusModel = data.model;
 
+      const prevStatusLoras = state.statusLoras;
+      const loraSig = JSON.stringify(data.loras || []);
+      const lorasChanged = prevStatusLoras !== null && loraSig !== prevStatusLoras;
+      state.statusLoras = loraSig;
       state.status = data;
+      if (lorasChanged) {
+        state.activeLoras = data.loras || [];
+        syncLoraDraftFromActive();
+        renderModelInfo();
+        renderLoraCard();
+      } else if (prevStatusLoras === null && state.currentModel) {
+        renderModelInfo();
+      }
       setPollState(true);
       // A server that stopped keeping request text (restarted with the option off)
       if (state.inspect && data.job_text === false) closeInspector();
@@ -1488,6 +1714,9 @@ function bindEvents() {
   $("models-pane").addEventListener("scroll", hideOptionTip, { passive: true });
 
   $("refresh-models").addEventListener("click", refreshModels);
+  $("refresh-loras").addEventListener("click", refreshLoras);
+  $("apply-loras").addEventListener("click", applyLoras);
+  $("unload-loras").addEventListener("click", unloadLoras);
   $("model-filter").addEventListener("input", () => {
     // A selection the filter hides would otherwise beat the typed path
     const filter = $("model-filter").value.trim().toLowerCase();

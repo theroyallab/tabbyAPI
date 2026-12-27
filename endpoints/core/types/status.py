@@ -2,6 +2,8 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
+from endpoints.core.types.lora import LoraLoadInfo
+
 
 class StatusJob(BaseModel):
     """A generation job, in progress or recently finished."""
@@ -58,6 +60,10 @@ class StatusResponse(BaseModel):
             "Path of the loaded model, so a client can tell when a load it didn't "
             "make (an inline load, another client) changed it; null without a model"
         ),
+    )
+    loras: List[LoraLoadInfo] = Field(
+        default_factory=list,
+        description="LoRA adapters currently applied to the loaded model, in load order",
     )
     cache: Optional[dict] = Field(
         default=None, description="The engine's cache statistics, when a model is loaded"

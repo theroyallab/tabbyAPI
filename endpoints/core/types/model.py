@@ -8,6 +8,7 @@ from typing import ClassVar, List, Literal, Optional, Union
 from common.config_models import LoggingConfig
 from loguru import logger
 from common.tabby_config import config
+from endpoints.core.types.lora import LoraLoadInfo
 
 
 class ModelCardParameters(BaseModel):
@@ -269,6 +270,10 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     inkling: Optional[bool] = None
 
     # Non-config arguments
+    loras: Optional[List[LoraLoadInfo]] = Field(
+        default=None,
+        description="LoRA adapters to attach during load, before warmup and generator creation",
+    )
     draft_model: Optional[DraftModelLoadRequest] = None
     skip_queue: Optional[bool] = False
     inherit_defaults: Optional[bool] = Field(

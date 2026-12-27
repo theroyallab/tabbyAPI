@@ -387,16 +387,13 @@ async def load_model(model_path: pathlib.Path, **kwargs):
 
 
 async def load_loras(lora_dir, **kwargs):
-    """Wrapper to load loras."""
-    if len(container.get_loras()) > 0:
-        await unload_loras()
-
+    """Wrapper to atomically replace active LoRAs."""
     return await container.load_loras(lora_dir, **kwargs)
 
 
-async def unload_loras():
-    """Wrapper to unload loras"""
-    await container.unload(loras_only=True)
+async def unload_loras(**kwargs):
+    """Wrapper to unload active LoRAs."""
+    await container.unload(loras_only=True, **kwargs)
 
 
 async def load_embedding_model(model_path: pathlib.Path, **kwargs):
