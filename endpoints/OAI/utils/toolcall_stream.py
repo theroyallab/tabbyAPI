@@ -160,7 +160,7 @@ class ToolCallDeltaEmitter:
 
     # -- events
 
-    def open_call(self, name: str, deltas: list):
+    def open_call(self, name: str, deltas: list, call_id: Optional[str] = None):
         self._index += 1
         self._in_call = True
         self._first_param = True
@@ -171,7 +171,7 @@ class ToolCallDeltaEmitter:
             deltas,
             {
                 "index": self._index,
-                "id": f"call_{uuid4().hex[:24]}",
+                "id": call_id or f"call_{uuid4().hex[:24]}",
                 "type": "function",
                 "function": {"name": name, "arguments": "{"},
             },
@@ -470,17 +470,18 @@ class QwenToolCallDeltaStreamer:
         self.emitter.verify(authoritative, label)
 
 
-_STRING_RUN = re.compile(r'[^"\\]+')
+_STRING_RUN = re.compile(r'[^"\\\x00-\x1f]+')
 _HIGH_SURROGATE = re.compile(r"\\u[dD][89aAbB]")
 _LITERAL_END = re.compile(r"[\s,}\]]")
 
 
 class MistralToolCallDeltaStreamer:
-    """Tokenize [TOOL_CALLS]name[ARGS]{...} calls, which have no closing tag.
+    """Tokenize [TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...} calls, which have no closing tag.
 
     Match json.dumps(json.loads(args), ensure_ascii=False) incrementally.
-    Ordinary string text can pass through immediately. Only incomplete escapes
-    and scalar tokens need to wait for more input inside an argument object.
+    Ordinary string text can pass through immediately (including literal
+    "[TOOL_CALLS]" inside JSON strings). Only incomplete escapes and scalar
+    tokens need to wait for more input inside an argument object.
     """
 
     def __init__(self, param_types: Optional[dict] = None):
@@ -497,49 +498,82 @@ class MistralToolCallDeltaStreamer:
     def names(self) -> list[str]:
         return list(self.emitter._names)
 
+    @staticmethod
+    def _hold_marker_prefix(buf: str, marker: str) -> str:
+        cut = buf.rfind(marker[0], max(0, len(buf) - len(marker) + 1))
+        if cut >= 0 and marker.startswith(buf[cut:]):
+            return buf[cut:]
+        return ""
+
     def feed(self, text: str) -> list:
         buf = self._buf + text
+        self._buf = ""
         deltas: list = []
         marker = mistral.TOOLCALL_START
 
-        # As in the final parser, a new marker starts a fresh call even
-        # after malformed JSON. Hold a possible marker prefix across feeds.
-        cut = buf.rfind(marker[0], 1 - len(marker))
-        if cut < 0 or not marker.startswith(buf[cut:]):
-            cut = len(buf)
-        chunks = buf[:cut].split(marker)
-        # Only the first chunk can continue a previous call.
-        self._buf = self._arguments(chunks[0], deltas) if self._depth else ""
-        for chunk in chunks[1:]:
-            header = mistral.TOOLCALL_HEADER.match(chunk)
+        while buf:
+            if self._depth:
+                # Inside a JSON argument object: consume JSON directly so
+                # "[TOOL_CALLS]" inside string values streams intact instead
+                # of splitting the call.
+                parts: list[str] = []
+                try:
+                    pos = self._read_json(buf, parts)
+                except ValueError:
+                    # A malformed escape, control character or literal
+                    # invalidates this call; drop it and scan the remainder
+                    # for the next marker. verify() reports the mismatch.
+                    self.emitter.argument_text("".join(parts), deltas)
+                    self._depth = 0
+                    self._in_string = False
+                    nxt = buf.find(marker)
+                    if nxt < 0:
+                        self._buf = self._hold_marker_prefix(buf, marker)
+                        break
+                    buf = buf[nxt:]
+                    continue
+
+                self.emitter.argument_text("".join(parts), deltas)
+                if not self._depth:
+                    self.emitter.close_call(deltas)
+                    buf = buf[pos + 1 :]
+                    continue
+
+                self._buf = buf[pos:]
+                break
+
+            start = buf.find(marker)
+            if start < 0:
+                self._buf = self._hold_marker_prefix(buf, marker)
+                break
+
+            buf = buf[start:]
+            header = mistral.TOOLCALL_HEADER.match(buf)
             if not header:
-                self._depth = 0
-                self._buf = marker + chunk
+                nxt = buf.find(marker, len(marker))
+                if nxt >= 0:
+                    buf = buf[nxt:]
+                    continue
+                self._buf = buf
+                break
+
+            after_header = header.end()
+            if after_header >= len(buf):
+                self._buf = buf
+                break
+
+            if buf[after_header] != "{":
+                buf = buf[after_header:]
                 continue
-            self.emitter.open_call(header[1], deltas)
+
+            func_name = header.group(1).strip()
+            call_id = header.group(2).strip() if header.group(2) else None
+            self.emitter.open_call(func_name, deltas, call_id=call_id)
             self._depth = 1
             self._in_string = False
-            self._buf = self._arguments(chunk[header.end() :], deltas)
-        self._buf += buf[cut:]
+            buf = buf[after_header + 1 :]
+
         return deltas
-
-    def _arguments(self, buf: str, deltas: list) -> str:
-        """Emit the stable JSON prefix and retain only an unfinished token."""
-        parts: list[str] = []
-        try:
-            pos = self._read_json(buf, parts)
-        except ValueError:
-            # A malformed escape or literal invalidates this call. Wait for
-            # the next marker without closing it. verify() reports the mismatch.
-            self._depth = 0
-            return ""
-        finally:
-            self.emitter.argument_text("".join(parts), deltas)
-
-        if not self._depth:
-            self.emitter.close_call(deltas)
-            return ""
-        return buf[pos:]
 
     def _read_json(self, buf: str, parts: list[str]) -> int:
         """Normalize complete tokens, stopping at the outer closing brace."""
@@ -556,11 +590,25 @@ class MistralToolCallDeltaStreamer:
                     pos = run.end()
                     continue
 
+                if ch != "\\":
+                    raise ValueError("Invalid control character in JSON string")
+
+                if pos + 1 >= len(buf):
+                    break
+
                 # Decode a whole escape before re-escaping it. A UTF-16
                 # surrogate pair must reach json.loads together.
-                end = pos + (6 if buf.startswith("\\u", pos) else 2)
-                if _HIGH_SURROGATE.match(buf, pos):
-                    end += 6
+                if buf[pos + 1] == "u":
+                    end = pos + 6
+                    if end <= len(buf) and _HIGH_SURROGATE.match(buf, pos):
+                        if pos + 6 < len(buf) and (
+                            buf[pos + 6] != "\\" or (pos + 7 < len(buf) and buf[pos + 7] != "u")
+                        ):
+                            raise ValueError("Unpaired high surrogate")
+                        end += 6
+                else:
+                    end = pos + 2
+
                 if end > len(buf):
                     break
                 decoded = json.loads('"' + buf[pos:end] + '"')

@@ -153,7 +153,7 @@ class ToolCallContractMixin:
                 self.assertLess(i, len(first_seen) + 1, "index opened out of order")
                 if i not in first_seen:
                     first_seen.append(i)
-                    self.assertTrue(delta["id"].startswith("call_"))
+                    self.assertTrue(delta["id"])
                     self.assertEqual(delta["type"], "function")
                     self.assertTrue(delta["function"]["name"])
                     self.assertTrue(delta["function"]["arguments"].startswith("{"))
@@ -236,7 +236,7 @@ class MistralToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase
         self.assertIn("differs from end-of-stream parse", error.call_args.args[0])
 
     def test_malformed_call_does_not_consume_the_next_call(self):
-        for invalid in [r'{"x":"\q"}', '{"x":bogus}', '{"x":"cut short']:
+        for invalid in [r'{"x":"\q"}', '{"x":bogus}', '{"x":"raw\nnewline"}', r'{"x":"\uD83D"}']:
             with self.subTest(invalid=invalid):
                 text = "[TOOL_CALLS]bad[ARGS]" + invalid + "[TOOL_CALLS]done[ARGS]{}"
                 streamer = tcs.make_delta_streamer("mistral")
@@ -247,6 +247,38 @@ class MistralToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase
                     d["function"]["arguments"] for frame in frames for d in frame if d["index"] == 1
                 )
                 self.assertEqual(args, "{}")
+
+    def test_tool_calls_marker_inside_string_streams_intact(self):
+        text = (
+            '[TOOL_CALLS]write[ARGS]{"code":"TOOLCALL_START = \\"[TOOL_CALLS]\\"; '
+            'example = \\"[TOOL_CALLS]fake[ARGS]{}\\""}'
+            '[TOOL_CALLS]done[ARGS]{"ok":true}'
+        )
+        expected = [(c.function.name, c.function.arguments) for c in mistral.parse_toolcalls(text)]
+        self.assertEqual(len(expected), 2)
+        for split in range(len(text) + 1):
+            with self.subTest(split=split):
+                streamer = tcs.make_delta_streamer("mistral")
+                frames = [streamer.feed(text[:split]), streamer.feed(text[split:])]
+                self.assert_frame_contract(frames, expected)
+                with patch.object(tcs.logger, "error") as error:
+                    streamer.verify(text, "req")
+                error.assert_not_called()
+
+    def test_call_id_is_preserved_in_streamed_deltas(self):
+        text = (
+            '[TOOL_CALLS]get_weather[CALL_ID]abc123456[ARGS]{"city":"Paris"}'
+            "[TOOL_CALLS]done[ARGS]{}"
+        )
+        expected = [(c.function.name, c.function.arguments) for c in mistral.parse_toolcalls(text)]
+        for split in range(len(text) + 1):
+            with self.subTest(split=split):
+                streamer = tcs.make_delta_streamer("mistral")
+                frames = [streamer.feed(text[:split]), streamer.feed(text[split:])]
+                self.assert_frame_contract(frames, expected)
+                ids = [d["id"] for f in frames for d in f if "id" in d]
+                self.assertEqual(ids[0], "abc123456")
+                self.assertTrue(ids[1].startswith("call_"))
 
 
 class QwenToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase):

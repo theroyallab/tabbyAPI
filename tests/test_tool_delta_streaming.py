@@ -138,6 +138,20 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(f.get("delta_tool_calls") for f in frames))
         self.assertEqual(frames[-1]["delta_tool_calls"], [])
 
+    async def test_mistral_stream_preserves_call_id_and_embedded_marker(self):
+        text = '[TOOL_CALLS]get_weather[CALL_ID]id9876543[ARGS]{"city":"[TOOL_CALLS] Paris"}'
+        mc = make_mc(pieces(text, 3), tool_format="mistral", reasoning=False)
+        frames, _ = await run_collector(mc, make_request())
+        _, result = await run_collector(mc, make_request(), streaming=False)
+
+        deltas = [d for f in frames for d in f.get("delta_tool_calls", [])]
+        ids = [d["id"] for d in deltas if "id" in d]
+        self.assertEqual(ids, ["id9876543"])
+        self.assertEqual(result["tool_calls"][0]["id"], "id9876543")
+        args = "".join(d["function"]["arguments"] for d in deltas)
+        self.assertEqual(args, result["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+
     async def test_tool_call_streams_incremental_frames(self):
         chunks = pieces(RS + "thinking" + RE) + pieces(tool_text())
         mc = make_mc(chunks)
