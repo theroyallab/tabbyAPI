@@ -1,6 +1,5 @@
 import json
 import re
-
 from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
@@ -55,7 +54,7 @@ def _coerce_param_value(raw: str) -> any:
         return raw
 
 
-def parse_toolcalls(text: str) -> list[ToolCall]:
+def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     # Scan for invoke blocks directly: every message on the tool channel is a
     # tool call, and each may hold one or more invokes. A block runs until
     # its closing tag or, if the model omitted it, the next invoke or the end
@@ -65,6 +64,9 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
     results = []
     for idx, open_match in enumerate(opens):
         func_name = open_match.group(1)
+        declared = (param_types or {}).get(func_name, {})
+        if not declared and len(set(func_name.split("."))) == 1:
+            func_name = func_name.split(".", 1)[0]
         body_start = open_match.end()
         body_end = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
         close = text.find("</atem:invoke>", body_start, body_end)
