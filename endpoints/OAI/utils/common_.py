@@ -94,25 +94,47 @@ def get_timings(
     )
 
 
-def aggregate_usage_stats(usage_stats_list: list[UsageStats]) -> UsageStats:
+def aggregate_usage_stats(
+    usage_stats_list: list[UsageStats], prompt_groups: list[int] | None = None
+) -> UsageStats:
+    """
+    Combine per generation usage. prompt_groups is parallel to usage_stats_list and
+    names the prompt each entry belongs to, for requests that batch several prompts.
+    """
+
     if len(usage_stats_list) == 1:
         return usage_stats_list[0]
 
     usl = usage_stats_list
-    prompt_tokens = usl[0].prompt_tokens
-    prompt_time = usl[0].prompt_time
-    prompt_tokens_per_sec = usl[0].prompt_tokens_per_sec
+    prompt_details = usl[0].prompt_tokens_details
+    if prompt_groups is None:
+        prompt_tokens = usl[0].prompt_tokens
+        prompt_time = usl[0].prompt_time
+        prompt_tokens_per_sec = usl[0].prompt_tokens_per_sec
+    else:
+        # Generations of one prompt share its prompt side stats, so take the first
+        # entry of each distinct prompt and sum those
+        firsts = {}
+        for group, us in zip(prompt_groups, usl, strict=True):
+            firsts.setdefault(group, us)
+        firsts = list(firsts.values())
+        prompt_tokens = sum(us.prompt_tokens for us in firsts)
+        prompt_time = sum(us.prompt_time or 0 for us in firsts)
+        prompt_details = PromptTokensDetails(
+            cached_tokens=sum(us.prompt_tokens_details.cached_tokens for us in firsts)
+        )
+        prompt_tokens_per_sec = prompt_tokens / prompt_time if prompt_time > 0 else 0.0
     completion_tokens = sum(us.completion_tokens for us in usl)
     completion_time = max(us.completion_time for us in usl)
     completion_tokens_per_sec = completion_tokens / (completion_time + 1e-20)
     total_tokens = prompt_tokens + completion_tokens
     total_time = prompt_time + completion_time
 
-    # n > 1 generations share one prompt, so prompt-side details come from the
-    # first entry while generation-side counters accumulate
+    # n > 1 generations share one prompt, so without prompt_groups the prompt side
+    # comes from the first entry while generation-side counters accumulate
     usage_stats = UsageStats(
         prompt_tokens=prompt_tokens,
-        prompt_tokens_details=usl[0].prompt_tokens_details,
+        prompt_tokens_details=prompt_details,
         prompt_time=prompt_time,
         prompt_tokens_per_sec=prompt_tokens_per_sec,
         completion_tokens=completion_tokens,
