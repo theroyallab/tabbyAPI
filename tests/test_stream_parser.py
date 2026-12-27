@@ -534,22 +534,36 @@ class GlimmerToolcallFormatTests(unittest.TestCase):
         self.assertEqual(self.parse(" to=ns.f<|message|>garbled<|eom|>"), [])
 
     def test_declared_dotted_name_untouched(self):
-        # A name exactly as registered (even a dotted one) is left alone
-        calls = self.parse(
-            '<atem:invoke name="tool.tool">\n<atem:parameter name="x">a</atem:parameter>\n</atem:invoke>',
-            param_types={"tool.tool": {"x": "string"}},
-        )
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].function.name, "tool.tool")
-        self.assertEqual(calls[0].function.arguments, '{"x": "a"}')
+        # A name registered verbatim (including zero-arg dotted tools) is left alone
+        for param_types in ({"tool.tool": {"x": "string"}}, {"tool.tool": {}}):
+            with self.subTest(param_types=param_types):
+                calls = self.parse(
+                    '<atem:invoke name="tool.tool">\n<atem:parameter name="x">a</atem:parameter>\n</atem:invoke>',
+                    param_types=param_types,
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].function.name, "tool.tool")
+                self.assertEqual(calls[0].function.arguments, '{"x": "a"}')
 
-    def test_undeclared_repeated_name_collapses(self):
+    def test_repeated_flat_name_collapses_when_registered(self):
         calls = self.parse(
-            '<atem:invoke name="bash.bash">\n<atem:parameter name="command">ls</atem:parameter>\n</atem:invoke>',
-            param_types={"other": {}},
+            '<atem:invoke name="bash.bash">\n<atem:parameter name="command">123</atem:parameter>\n</atem:invoke>',
+            param_types={"bash": {"command": "string"}},
         )
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].function.name, "bash")
+        # Declared string parameter stays a string (not coerced to int) after collapsing
+        self.assertEqual(calls[0].function.arguments, '{"command": "123"}')
+
+    def test_unregistered_repeated_name_not_collapsed(self):
+        for param_types in (None, {"other": {}}):
+            with self.subTest(param_types=param_types):
+                calls = self.parse(
+                    '<atem:invoke name="bash.bash">\n<atem:parameter name="command">ls</atem:parameter>\n</atem:invoke>',
+                    param_types=param_types,
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].function.name, "bash.bash")
 
 
 class HarmonyToolcallFormatTests(unittest.TestCase):
@@ -1132,9 +1146,7 @@ class MistralToolcallFormatTests(unittest.TestCase):
         self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
 
     def test_malformed_call_does_not_drop_subsequent_valid_call(self):
-        calls = self.parse(
-            '[TOOL_CALLS]broken[ARGS]{not json[TOOL_CALLS]ping[ARGS]{}'
-        )
+        calls = self.parse("[TOOL_CALLS]broken[ARGS]{not json[TOOL_CALLS]ping[ARGS]{}")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].function.name, "ping")
         self.assertEqual(calls[0].function.arguments, "{}")

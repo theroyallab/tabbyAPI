@@ -41,12 +41,18 @@ _INVOKE_OPEN = re.compile(r'<atem:invoke name="([^"]+)">')
 _PARAM = re.compile(r'<atem:parameter name="([^"]+)">(.*?)</atem:parameter>', re.DOTALL)
 
 
-def _coerce_param_value(raw: str) -> any:
+def _coerce_param_value(raw: str, declared: str | None = None) -> any:
     """
-    JSON-decode lists, objects, numbers, booleans and null; keep anything
-    else as a string. String values are not stripped: the template renders
-    them verbatim, with no whitespace around the parameter tags.
+    Keep declared string parameters verbatim; otherwise JSON-decode lists,
+    objects, numbers, booleans and null and fall back to the raw string.
+    String values are not stripped: the template renders them verbatim, with
+    no whitespace around the parameter tags.
     """
+
+    if declared == "string":
+        return raw
+    if declared == "boolean" and raw.strip().lower() in ("true", "false"):
+        return raw.strip().lower() == "true"
 
     try:
         return json.loads(raw)
@@ -64,9 +70,11 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     results = []
     for idx, open_match in enumerate(opens):
         func_name = open_match.group(1)
+        if param_types and func_name not in param_types:
+            parts = func_name.split(".")
+            if len(parts) == 2 and parts[0] == parts[1] and parts[0] in param_types:
+                func_name = parts[0]
         declared = (param_types or {}).get(func_name, {})
-        if not declared and len(set(func_name.split("."))) == 1:
-            func_name = func_name.split(".", 1)[0]
         body_start = open_match.end()
         body_end = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
         close = text.find("</atem:invoke>", body_start, body_end)
@@ -74,7 +82,8 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
 
         args = {}
         for pm in _PARAM.finditer(body):
-            args[pm.group(1)] = _coerce_param_value(pm.group(2))
+            key = pm.group(1)
+            args[key] = _coerce_param_value(pm.group(2), declared.get(key))
 
         args_json = json.dumps(args, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
