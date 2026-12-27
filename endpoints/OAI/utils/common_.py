@@ -106,24 +106,31 @@ def aggregate_usage_stats(
         return usage_stats_list[0]
 
     usl = usage_stats_list
-    prompt_details = usl[0].prompt_tokens_details
     if prompt_groups is None:
-        prompt_tokens = usl[0].prompt_tokens
-        prompt_time = usl[0].prompt_time
-        prompt_tokens_per_sec = usl[0].prompt_tokens_per_sec
+        firsts = [usl[0]]
     else:
         # Generations of one prompt share its prompt side stats, so take the first
-        # entry of each distinct prompt and sum those
-        firsts = {}
+        # entry of each distinct prompt
+        seen = {}
         for group, us in zip(prompt_groups, usl, strict=True):
-            firsts.setdefault(group, us)
-        firsts = list(firsts.values())
+            seen.setdefault(group, us)
+        firsts = list(seen.values())
+
+    if len(firsts) == 1:
+        prompt_tokens = firsts[0].prompt_tokens
+        prompt_details = firsts[0].prompt_tokens_details
+        prompt_time = firsts[0].prompt_time
+        prompt_tokens_per_sec = firsts[0].prompt_tokens_per_sec
+    else:
         prompt_tokens = sum(us.prompt_tokens for us in firsts)
-        prompt_time = sum(us.prompt_time or 0 for us in firsts)
-        prompt_details = PromptTokensDetails(
-            cached_tokens=sum(us.prompt_tokens_details.cached_tokens for us in firsts)
+        cached_tokens = sum(us.prompt_tokens_details.cached_tokens for us in firsts)
+        prompt_details = PromptTokensDetails(cached_tokens=cached_tokens)
+        prompt_time = round(sum(us.prompt_time or 0 for us in firsts), 2)
+        prompt_tokens_per_sec = (
+            round(max(prompt_tokens - cached_tokens, 0) / prompt_time, 2)
+            if prompt_time > 0
+            else "Indeterminate"
         )
-        prompt_tokens_per_sec = prompt_tokens / prompt_time if prompt_time > 0 else 0.0
     completion_tokens = sum(us.completion_tokens for us in usl)
     completion_time = max(us.completion_time for us in usl)
     completion_tokens_per_sec = completion_tokens / (completion_time + 1e-20)

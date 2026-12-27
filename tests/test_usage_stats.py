@@ -141,7 +141,38 @@ class AggregateUsageStatsTests(unittest.TestCase):
         self.assertEqual(aggregated.completion_tokens, 70)
         self.assertEqual(aggregated.total_tokens, 1470)
         self.assertAlmostEqual(aggregated.prompt_time, 0.12)
-        self.assertAlmostEqual(aggregated.prompt_tokens_per_sec, 1400 / 0.12)
+        # Only the 500 uncached prompt tokens (100 + 400) were prefilled in 0.12 s
+        self.assertEqual(aggregated.prompt_tokens_per_sec, round(500 / 0.12, 2))
+
+    def test_single_prompt_with_n_2_preserves_prompt_throughput(self):
+        stats = [
+            get_usage_stats(generation()),
+            get_usage_stats(generation(cached_tokens=0)),
+        ]
+
+        aggregated = aggregate_usage_stats(stats, [0, 0])
+
+        self.assertEqual(aggregated.prompt_tokens, 1000)
+        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
+        self.assertEqual(aggregated.prompt_tokens_per_sec, 1666.67)
+
+    def test_two_prompts_with_zero_prompt_time_report_indeterminate(self):
+        stats = [
+            get_usage_stats(generation(prompt_time=0.0, prompt_tokens_per_sec="Indeterminate")),
+            get_usage_stats(
+                generation(
+                    prompt_tokens=400,
+                    cached_tokens=400,
+                    prompt_time=0.0,
+                    prompt_tokens_per_sec="Indeterminate",
+                )
+            ),
+        ]
+
+        aggregated = aggregate_usage_stats(stats, [0, 1])
+
+        self.assertEqual(aggregated.prompt_time, 0.0)
+        self.assertEqual(aggregated.prompt_tokens_per_sec, "Indeterminate")
 
     def test_two_prompts_with_n_2_count_each_prompt_once(self):
         stats = [
