@@ -29,7 +29,9 @@ _CALL_PATTERN = re.compile(
     r"<\|tool_call>call:\s*([a-zA-Z0-9_.-]+)\s*\{(.*?)\}<tool_call\|>", re.DOTALL
 )
 _STRING_PATTERN = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|<\|"\|>(.*?)<\|"\|>', re.DOTALL)
-_KEY_PATTERN = re.compile(r"([a-zA-Z0-9_]+)\s*:")
+# A bare key is everything between the start, "{" or "," and the next ":". Quoted keys
+# are already string placeholders when this runs, so they are skipped
+_KEY_PATTERN = re.compile(r"((?:^|[{,])\s*)(?!@STR_\d+@)([^\s{}\[\],:][^{}\[\],:]*?)\s*:")
 
 
 def _gemma_to_json(raw_args: str) -> dict:
@@ -46,14 +48,14 @@ def _gemma_to_json(raw_args: str) -> dict:
             s = json.dumps(match.group(2))
 
         strings.append(s)
-        # Use a token containing symbols (@) so _KEY_PATTERN won't accidentally match it
+        # _KEY_PATTERN skips tokens of this form
         return f"@STR_{len(strings) - 1}@"
 
     # 1. Protect all strings (standard and Gemma)
     text = _STRING_PATTERN.sub(repl_string, raw_args)
 
     # 2. Quote bare keys (e.g., key: -> "key":)
-    text = _KEY_PATTERN.sub(r'"\1":', text)
+    text = _KEY_PATTERN.sub(r'\1"\2":', text)
 
     # 3. Restore strings directly into the raw JSON text
     text = re.sub(r"@STR_(\d+)@", lambda m: strings[int(m.group(1))], text)
