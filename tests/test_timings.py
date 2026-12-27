@@ -300,6 +300,12 @@ class StreamAttachTests(unittest.TestCase):
         self.assertNotIn("model_name", data)
         self.assertTrue(data["id"].startswith("cmpl-"))
 
+    def test_chat_response_uses_chatcmpl_id(self):
+        response = compose_chat_response("abc", [generation()], "my-model", True)
+
+        self.assertEqual(response.model, "my-model")
+        self.assertEqual(response.id, "chatcmpl-abc")
+
     def test_stream_chunk_draft_keys_follow_the_timings_object(self):
         chunk = generation()
         del chunk["draft_accept"]
