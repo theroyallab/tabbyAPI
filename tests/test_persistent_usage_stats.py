@@ -97,14 +97,14 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(custom["requests"], 1)
 
     def test_series_aggregates_by_granularity(self):
-        now = time.time()
-        self.record(when=now - 3600)
-        self.record(when=now - 60)
-        points = self.store.series("today", granularity="hour")
+        hour_start = int(time.time() // 3600) * 3600
+        self.record(when=hour_start - 3600 + 60)
+        self.record(when=hour_start + 60)
+        points = self.store.series("lifetime", granularity="hour")
         self.assertEqual(len(points), 2)
         self.assertEqual(sum(p["input_tokens"] for p in points), 2000)
         day_points = self.store.series("week", granularity="day")
-        self.assertEqual(len(day_points), 1)
+        self.assertEqual(sum(p["input_tokens"] for p in day_points), 2000)
 
     def test_model_load_unload_and_lifetime_summary(self):
         self.store.record_model_load("m1")
@@ -119,19 +119,21 @@ class StoreTests(unittest.TestCase):
         self.assertGreater(summary["m1"]["inference_seconds"], 0)
 
     def test_since_model_load_and_server_start(self):
-        # Buckets are hourly, so the request counted for the load window is
-        # placed in an earlier hour than the second load
+        # Exact session boundaries: a request belongs to the session
+        # active when it finished, not to the current hour bucket
         self.store.start_server()
         self.store.record_model_load("m1")
         self.record(model="m1")
         self.assertEqual(self.store.query("since_server_start")["requests"], 1)
         self.assertEqual(self.store.query("since_model_load")["requests"], 1)
-        self.record(model="m1", when=time.time() - 3600)
+        self.record(model="m1")
         self.assertEqual(self.store.query("lifetime")["requests"], 2)
         time.sleep(0.01)
         self.store.record_model_load("m2")
-        # Only the request in the current hour is inside the new window
-        self.assertEqual(self.store.query("since_model_load")["requests"], 1)
+        # The new model session has no requests yet
+        self.assertEqual(self.store.query("since_model_load")["requests"], 0)
+        # The previous model's latest session is still queryable by filter
+        self.assertEqual(self.store.query("since_model_load", "m1")["requests"], 2)
 
     def test_persistence_across_reopen(self):
         self.record()
@@ -187,26 +189,104 @@ class StoreTests(unittest.TestCase):
 
 
 class TierSplitTests(unittest.TestCase):
-    def _container(self, metrics):
+    def _container(self):
         from backends.exllamav3.model import ExllamaV3Container
 
-        container = object.__new__(ExllamaV3Container)
-        container.generator = SimpleNamespace(
-            generator=SimpleNamespace(pagetable=SimpleNamespace(metrics=metrics))
+        return object.__new__(ExllamaV3Container)
+
+    def _job(self, pages, cached_pages, cached_tokens=0):
+        return SimpleNamespace(
+            job=SimpleNamespace(
+                sequences=[
+                    SimpleNamespace(
+                        allocated_pages=[
+                            SimpleNamespace(phash=phash, kv_position=kvp)
+                            for phash, kvp in pages
+                        ]
+                    )
+                ],
+                cached_pages=cached_pages,
+                cached_tokens=cached_tokens,
+            )
         )
-        return container
 
-    def test_split_uses_counter_deltas(self):
-        before = {"alloc_cached_pages": 10, "alloc_tier_pages": 2, "alloc_disk_pages": 1}
-        after = {"alloc_cached_pages": 20, "alloc_tier_pages": 5, "alloc_disk_pages": 2}
-        container = self._container(after)
-        # 3 tier pages (768 tokens) of which 1 from disk (256), total cached 1000
-        vram, ram, disk = container._cache_tier_split(before, 1000)
-        self.assertEqual((vram, ram, disk), (232, 512, 256))
+    def test_classify_by_provenance(self):
+        container = self._container()
+        snapshot = {"vram": {b"a", b"b"}, "ram": {b"c", b"d"}, "disk": {b"e"}}
+        job = self._job(
+            [(b"a", 256), (b"c", 256), (b"e", 256), (b"x", 256), (b"f", 0)],
+            cached_pages=4,
+            cached_tokens=40,
+        )
+        # a=vram, c=ram, e=disk, x=unclassified->vram, +40 partial->vram
+        vram, ram, disk = container._classify_allocated_prefix(job, snapshot)
+        self.assertEqual((vram, ram, disk), (256 + 256 + 40, 256, 256))
 
-    def test_split_without_snapshot_is_all_vram(self):
-        container = self._container({})
-        self.assertEqual(container._cache_tier_split(None, 500), (500, 0, 0))
+    def test_classify_without_snapshot_is_none(self):
+        container = self._container()
+        self.assertIsNone(container._classify_allocated_prefix(self._job([], 0), None))
+
+    def test_classify_stops_at_first_incomplete_page(self):
+        container = self._container()
+        snapshot = {"vram": {b"a"}, "ram": set(), "disk": set()}
+        job = self._job([(b"a", 256), (b"a", 0), (b"a", 256)], cached_pages=1)
+        self.assertEqual(container._classify_allocated_prefix(job, snapshot), (256, 0, 0))
+
+
+class SessionExactTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = make_store(self.tmp.name)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_same_hour_model_switch_is_exact(self):
+        # Two loads in the same hour: only the second session's request
+        # may appear in since_model_load
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.record_request("m1", "completed", 100, 50, 0, 0, 10, 0.1, 0.2)
+        self.store.record_model_load("m2")
+        self.store.record_request("m2", "completed", 200, 100, 0, 0, 20, 0.2, 0.4)
+        self.assertEqual(self.store.query("since_model_load")["input_tokens"], 200)
+        self.assertEqual(self.store.query("since_model_load", "m1")["input_tokens"], 100)
+        self.assertEqual(self.store.query("since_server_start")["input_tokens"], 300)
+        # Lifetime buckets still contain both
+        self.assertEqual(self.store.query("lifetime")["input_tokens"], 300)
+
+    def test_unload_and_reload(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.record_request("m1", "completed", 100, 0, 0, 0, 5, 0.1, 0.1)
+        self.store.record_model_unload()
+        self.store.record_model_load("m1")
+        self.assertEqual(self.store.query("since_model_load")["requests"], 0)
+        self.store.record_request("m1", "completed", 50, 0, 0, 0, 2, 0.1, 0.1)
+        self.assertEqual(self.store.query("since_model_load")["requests"], 1)
+
+    def test_recomputed_prefill_is_separate(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.record_request(
+            "m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, recomputed_prefill=300
+        )
+        totals = self.store.query("since_model_load")
+        self.assertEqual(totals["recomputed_prefill"], 300)
+        # Logical invariant: cached + uncached == input
+        self.assertEqual(totals["cached_total"] + totals["uncached"], totals["input_tokens"])
+        self.assertEqual(self.store.query("lifetime")["recomputed_prefill"], 300)
+
+    def test_session_series_excludes_previous_session(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.record_request("m1", "completed", 100, 0, 0, 0, 5, 0.1, 0.1)
+        self.store.record_model_load("m2")
+        self.store.record_request("m2", "completed", 200, 0, 0, 0, 5, 0.1, 0.1)
+        points = self.store.series("since_model_load", granularity="hour")
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]["input_tokens"], 200)
 
 
 if __name__ == "__main__":

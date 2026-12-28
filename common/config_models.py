@@ -1052,6 +1052,14 @@ class MemoryConfig(BaseConfigModel):
     )
 
 
+class ApiPriceConfig(BaseConfigModel):
+    """Hypothetical API prices per million tokens for one model."""
+
+    input_per_million: Optional[float] = Field(None, ge=0)
+    cached_per_million: Optional[float] = Field(None, ge=0)
+    output_per_million: Optional[float] = Field(None, ge=0)
+
+
 class StatisticsConfig(BaseConfigModel):
     """Persistent usage statistics shown on the status page.
 
@@ -1113,6 +1121,14 @@ class StatisticsConfig(BaseConfigModel):
             "only. No default price is built in."
         ),
         ge=0,
+    )
+    api_prices: Optional[dict[str, ApiPriceConfig]] = Field(
+        None,
+        description=(
+            "Per-model hypothetical API prices (input_per_million, "
+            "cached_per_million, output_per_million), overriding the global "
+            "api_price_* values for that model. Comparison only."
+        ),
     )
 
 

@@ -21,6 +21,13 @@ class UsageTotals(BaseModel):
     cached_total: int = Field(description="All cached input")
     uncached: int = Field(description="Input tokens that had to be processed")
     output_tokens: int = Field(description="Generated tokens")
+    recomputed_prefill: int = Field(
+        default=0,
+        description=(
+            "Prefill tokens recomputed by requeue rounds after eviction; "
+            "physical work beyond the logical input count"
+        ),
+    )
     total_tokens: int = Field(description="Input plus output tokens")
     prefill_seconds: float = Field(description="Time spent on uncached input")
     gen_seconds: float = Field(description="Time spent generating")
@@ -56,6 +63,7 @@ class UsageSeriesPoint(BaseModel):
     cached_total: int
     uncached: int
     output_tokens: int
+    recomputed_prefill: int = 0
     total_tokens: int
     prefill_seconds: float
     gen_seconds: float

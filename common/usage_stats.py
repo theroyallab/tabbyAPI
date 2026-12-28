@@ -53,11 +53,36 @@ CREATE TABLE IF NOT EXISTS model_sessions (
     ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_model ON model_sessions (model);
+CREATE TABLE IF NOT EXISTS server_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at REAL NOT NULL,
+    ended_at REAL
+);
+CREATE TABLE IF NOT EXISTS session_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_session_id INTEGER NOT NULL,
+    model_session_id INTEGER,
+    model TEXT NOT NULL,
+    finished_at REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_vram INTEGER NOT NULL DEFAULT 0,
+    cached_ram INTEGER NOT NULL DEFAULT 0,
+    cached_disk INTEGER NOT NULL DEFAULT 0,
+    uncached INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    recomputed_prefill INTEGER NOT NULL DEFAULT 0,
+    prefill_seconds REAL NOT NULL DEFAULT 0.0,
+    gen_seconds REAL NOT NULL DEFAULT 0.0
+);
+CREATE INDEX IF NOT EXISTS idx_session_records_server ON session_records (server_session_id);
+CREATE INDEX IF NOT EXISTS idx_session_records_model ON session_records (model_session_id);
 """
 
 _BUCKET_COLUMNS = (
     "requests, failed, aborted, input_tokens, cached_vram, cached_ram, "
-    "cached_disk, uncached, output_tokens, prefill_seconds, gen_seconds"
+    "cached_disk, uncached, output_tokens, recomputed_prefill, "
+    "prefill_seconds, gen_seconds"
 )
 
 
@@ -76,6 +101,7 @@ def _empty_totals() -> dict:
         "cached_disk": 0,
         "uncached": 0,
         "output_tokens": 0,
+        "recomputed_prefill": 0,
         "prefill_seconds": 0.0,
         "gen_seconds": 0.0,
     }
@@ -95,6 +121,8 @@ class UsageStatsStore:
         self._conn: Optional[sqlite3.Connection] = None
         self._enabled = False
         self._warned = False
+        self._server_session_id: Optional[int] = None
+        self._model_session_id: Optional[int] = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -110,6 +138,14 @@ class UsageStatsStore:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript(_SCHEMA)
+                # Migrate buckets created before recomputed_prefill existed
+                columns = [
+                    row[1] for row in conn.execute("PRAGMA table_info(buckets)").fetchall()
+                ]
+                if "recomputed_prefill" not in columns:
+                    conn.execute(
+                        "ALTER TABLE buckets ADD COLUMN recomputed_prefill INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.commit()
                 self._conn = conn
                 return True
@@ -165,12 +201,26 @@ class UsageStatsStore:
     # -- server / model lifecycle ------------------------------------------
 
     def start_server(self) -> None:
-        """Record a fresh process start; 'since server start' views use it."""
+        """Record a fresh process start; 'since server start' views use it.
+
+        Session records of the previous process are dropped: they exist
+        only to answer exact since-start queries for the current run,
+        while hourly buckets keep the long-term history.
+        """
         if not self._require():
             return
         with self._lock:
             now = time.time()
             self._set_meta("server_start", repr(now))
+            self._conn.execute(
+                "UPDATE server_sessions SET ended_at = ? WHERE ended_at IS NULL", (now,)
+            )
+            cursor = self._conn.execute(
+                "INSERT INTO server_sessions (started_at) VALUES (?)", (now,)
+            )
+            self._server_session_id = cursor.lastrowid
+            self._model_session_id = None
+            self._conn.execute("DELETE FROM session_records")
             self._conn.commit()
 
     def record_model_load(self, model: str) -> None:
@@ -181,8 +231,20 @@ class UsageStatsStore:
             self._set_meta("last_model_load", repr(now))
             self._set_meta("last_model", model)
             self._conn.execute(
+                "UPDATE model_sessions SET ended_at = ? WHERE ended_at IS NULL", (now,)
+            )
+            cursor = self._conn.execute(
                 "INSERT INTO model_sessions (model, started_at) VALUES (?, ?)",
                 (model, now),
+            )
+            self._model_session_id = cursor.lastrowid
+            # Keep only the newest session's records per model, so a
+            # filtered "since model load" query can still show that
+            # model's latest session after a switch
+            self._conn.execute(
+                "DELETE FROM session_records WHERE model_session_id IS NOT NULL "
+                "AND model_session_id NOT IN "
+                "(SELECT MAX(id) FROM model_sessions GROUP BY model)"
             )
             self._conn.commit()
 
@@ -200,6 +262,7 @@ class UsageStatsStore:
                     (time.time(), row[0]),
                 )
                 self._conn.commit()
+            self._model_session_id = None
 
     # -- request recording ---------------------------------------------------
 
@@ -214,6 +277,7 @@ class UsageStatsStore:
         output_tokens: int,
         prefill_seconds: float,
         gen_seconds: float,
+        recomputed_prefill: int = 0,
         when: Optional[float] = None,
     ) -> None:
         """Record one finished request. ``outcome`` is completed/failed/aborted."""
@@ -223,10 +287,11 @@ class UsageStatsStore:
         if input_tokens < 0 or output_tokens < 0:
             return
         with self._lock:
-            bucket = _hour_bucket(when if when is not None else time.time())
+            finished_at = when if when is not None else time.time()
+            bucket = _hour_bucket(finished_at)
             self._conn.execute(
                 f"INSERT INTO buckets (bucket_start, model, {_BUCKET_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(bucket_start, model) DO UPDATE SET "
                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in _BUCKET_COLUMNS.split(", ")),
                 (
@@ -241,10 +306,36 @@ class UsageStatsStore:
                     int(cached_disk),
                     max(0, int(input_tokens) - cached_total),
                     int(output_tokens),
+                    int(recomputed_prefill or 0),
                     float(prefill_seconds or 0.0),
                     float(gen_seconds or 0.0),
                 ),
             )
+            # Exact per-request record for the current sessions only;
+            # pruned on the next server start or model load
+            if self._server_session_id is not None:
+                self._conn.execute(
+                    "INSERT INTO session_records (server_session_id, model_session_id, "
+                    "model, finished_at, outcome, input_tokens, cached_vram, cached_ram, "
+                    "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                    "prefill_seconds, gen_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        self._server_session_id,
+                        self._model_session_id,
+                        model or "unknown",
+                        finished_at,
+                        outcome,
+                        int(input_tokens),
+                        int(cached_vram),
+                        int(cached_ram),
+                        int(cached_disk),
+                        max(0, int(input_tokens) - cached_total),
+                        int(output_tokens),
+                        int(recomputed_prefill or 0),
+                        float(prefill_seconds or 0.0),
+                        float(gen_seconds or 0.0),
+                    ),
+                )
             self._conn.commit()
 
     # -- queries ---------------------------------------------------------------
@@ -290,6 +381,81 @@ class UsageStatsStore:
             return 0.0, now
         return 0.0, now
 
+    def _sum_session_records(self, session_kind: str, model: Optional[str]) -> tuple[dict, float, float]:
+        """Exact totals for the current server or model session.
+
+        Uses per-request records with exact timestamps, so requests from
+        an earlier session that share the same hourly bucket are never
+        included. Returns (totals, session_start, now).
+        """
+        totals = _empty_totals()
+        if not self._require():
+            return totals, 0.0, time.time()
+        with self._lock:
+            if session_kind == "server":
+                row = self._conn.execute(
+                    "SELECT id, started_at FROM server_sessions "
+                    "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if not row:
+                    return totals, 0.0, time.time()
+                session_id, started = row
+                if model:
+                    rows = self._conn.execute(
+                        "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                        "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
+                        "gen_seconds, outcome FROM session_records "
+                        "WHERE server_session_id = ? AND finished_at >= ? AND model = ?",
+                        (session_id, started, model),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                        "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
+                        "gen_seconds, outcome FROM session_records "
+                        "WHERE server_session_id = ? AND finished_at >= ?",
+                        (session_id, started),
+                    ).fetchall()
+            else:
+                if model:
+                    row = self._conn.execute(
+                        "SELECT id, started_at FROM model_sessions WHERE model = ? "
+                        "ORDER BY id DESC LIMIT 1",
+                        (model,),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT id, started_at FROM model_sessions "
+                        "ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                if not row:
+                    return totals, 0.0, time.time()
+                session_id, started = row
+                rows = self._conn.execute(
+                    "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                    "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
+                    "gen_seconds, outcome FROM session_records "
+                    "WHERE model_session_id = ? AND finished_at >= ?",
+                    (session_id, started),
+                ).fetchall()
+            for row in rows:
+                totals["input_tokens"] += row[0]
+                totals["cached_vram"] += row[1]
+                totals["cached_ram"] += row[2]
+                totals["cached_disk"] += row[3]
+                totals["uncached"] += row[4]
+                totals["output_tokens"] += row[5]
+                totals["recomputed_prefill"] += row[6]
+                totals["prefill_seconds"] += row[7]
+                totals["gen_seconds"] += row[8]
+                if row[9] == "completed":
+                    totals["requests"] += 1
+                elif row[9] == "failed":
+                    totals["failed"] += 1
+                elif row[9] == "aborted":
+                    totals["aborted"] += 1
+        return totals, started, time.time()
+
     def query(
         self,
         period: str = "lifetime",
@@ -299,20 +465,26 @@ class UsageStatsStore:
     ) -> dict:
         """Totals for a period, plus derived weighted rates and hit rate."""
         if period == "since_server_start":
-            stored = self._get_meta("server_start") if self._require() else None
-            lo = float(stored) if stored else 0.0
-            hi = time.time()
-        elif period == "since_model_load":
-            stored = self._get_meta("last_model_load") if self._require() else None
-            lo = float(stored) if stored else 0.0
-            hi = time.time()
-        elif start is not None and end is not None:
+            totals, lo, hi = self._sum_session_records("server", model)
+            totals["period_start"] = lo
+            totals["period_end"] = hi
+            return self._finalize_totals(totals)
+        if period == "since_model_load":
+            totals, lo, hi = self._sum_session_records("model", model)
+            totals["period_start"] = lo
+            totals["period_end"] = hi
+            return self._finalize_totals(totals)
+        if start is not None and end is not None:
             lo, hi = start, end
         else:
             lo, hi = self.period_bounds(period)
         totals = self._sum_buckets(lo, hi, model)
         totals["period_start"] = lo
         totals["period_end"] = hi
+        return self._finalize_totals(totals)
+
+    @staticmethod
+    def _finalize_totals(totals: dict) -> dict:
         totals["cached_total"] = totals["cached_vram"] + totals["cached_ram"] + totals["cached_disk"]
         totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"]
         totals["hit_rate"] = (
@@ -340,11 +512,75 @@ class UsageStatsStore:
         month, week for year, day for lifetime/custom.
         """
         if period in ("since_server_start", "since_model_load"):
-            meta_key = "server_start" if period == "since_server_start" else "last_model_load"
-            stored = self._get_meta(meta_key) if self._require() else None
-            lo = float(stored) if stored else 0.0
-            hi = time.time()
-        elif start is not None and end is not None:
+            # Exact per-request records for the current session, grouped
+            # by the requested granularity
+            if granularity is None:
+                granularity = "hour"
+            if not self._require():
+                return []
+            kind = "server" if period == "since_server_start" else "model"
+            with self._lock:
+                if kind == "server":
+                    row = self._conn.execute(
+                        "SELECT id, started_at FROM server_sessions "
+                        "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if not row:
+                        return []
+                    rows = self._conn.execute(
+                        "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
+                        "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                        "prefill_seconds, gen_seconds, outcome FROM session_records "
+                        "WHERE server_session_id = ? AND finished_at >= ?",
+                        (row[0], row[1]),
+                    ).fetchall()
+                else:
+                    if model:
+                        row = self._conn.execute(
+                            "SELECT id, started_at FROM model_sessions WHERE model = ? "
+                            "ORDER BY id DESC LIMIT 1",
+                            (model,),
+                        ).fetchone()
+                    else:
+                        row = self._conn.execute(
+                            "SELECT id, started_at FROM model_sessions ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    if not row:
+                        return []
+                    rows = self._conn.execute(
+                        "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
+                        "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                        "prefill_seconds, gen_seconds, outcome FROM session_records "
+                        "WHERE model_session_id = ? AND finished_at >= ?",
+                        (row[0], row[1]),
+                    ).fetchall()
+            points: dict[int, dict] = {}
+            for row in rows:
+                key = _series_key(int(row[0]), granularity)
+                point = points.setdefault(key, {"bucket_start": key, **_empty_totals()})
+                point["input_tokens"] += row[1]
+                point["cached_vram"] += row[2]
+                point["cached_ram"] += row[3]
+                point["cached_disk"] += row[4]
+                point["uncached"] += row[5]
+                point["output_tokens"] += row[6]
+                point["recomputed_prefill"] += row[7]
+                point["prefill_seconds"] += row[8]
+                point["gen_seconds"] += row[9]
+                if row[10] == "completed":
+                    point["requests"] += 1
+                elif row[10] == "failed":
+                    point["failed"] += 1
+                elif row[10] == "aborted":
+                    point["aborted"] += 1
+            result = []
+            for key in sorted(points):
+                point = points[key]
+                point["cached_total"] = point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
+                point["total_tokens"] = point["input_tokens"] + point["output_tokens"]
+                result.append(point)
+            return result
+        if start is not None and end is not None:
             lo, hi = start, end
         else:
             lo, hi = self.period_bounds(period)
@@ -419,6 +655,35 @@ class UsageStatsStore:
                 )
         return out
 
+    def models_for_period(
+        self,
+        period: str = "lifetime",
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+    ) -> list[str]:
+        """Distinct models with records in the period (for per-model costs)."""
+        if not self._require():
+            return []
+        with self._lock:
+            if period in ("since_server_start", "since_model_load"):
+                return [
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT DISTINCT model FROM session_records"
+                    ).fetchall()
+                ]
+            if start is not None and end is not None:
+                lo, hi = start, end
+            else:
+                lo, hi = self.period_bounds(period)
+            return [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT DISTINCT model FROM buckets WHERE bucket_start >= ? AND bucket_start < ?",
+                    (_hour_bucket(lo), _hour_bucket(hi) + 3600),
+                ).fetchall()
+            ]
+
     def first_record(self) -> Optional[float]:
         if not self._require():
             return None
@@ -439,21 +704,40 @@ def _series_key(epoch: int, granularity: str) -> int:
     return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
 
-def estimate_costs(totals: dict, settings) -> dict:
+def _api_prices(settings, model: Optional[str]) -> tuple[float, float, float]:
+    """(input, cached, output) prices per million for a model, if configured."""
+    overrides = getattr(settings, "api_prices", None) or {}
+    entry = overrides.get(model) if model else None
+    if entry is not None:
+        return (
+            getattr(entry, "input_per_million", None) or 0.0,
+            getattr(entry, "cached_per_million", None) or 0.0,
+            getattr(entry, "output_per_million", None) or 0.0,
+        )
+    return (
+        getattr(settings, "api_price_input_per_million", None) or 0.0,
+        getattr(settings, "api_price_cached_per_million", None) or 0.0,
+        getattr(settings, "api_price_output_per_million", None) or 0.0,
+    )
+
+
+def estimate_costs(totals: dict, settings, model: Optional[str] = None) -> dict:
     """Estimated electricity and hypothetical API costs. Estimates only.
 
     Electricity uses the recorded busy inference time (prefill + generation)
     at the configured average draw. API cost prices uncached input, cached
-    input and output separately, per million tokens.
+    input and output separately, per million tokens, using the per-model
+    override when one is configured for ``model``.
     """
     busy_seconds = totals.get("prefill_seconds", 0.0) + totals.get("gen_seconds", 0.0)
     kwh = busy_seconds / 3600.0 * (settings.power_watts or 0.0) / 1000.0
     electricity = kwh * (settings.electricity_price_per_kwh or 0.0)
     cached_total = totals.get("cached_vram", 0) + totals.get("cached_ram", 0) + totals.get("cached_disk", 0)
+    p_input, p_cached, p_output = _api_prices(settings, model)
     api = (
-        totals.get("uncached", 0) * (settings.api_price_input_per_million or 0.0)
-        + cached_total * (settings.api_price_cached_per_million or 0.0)
-        + totals.get("output_tokens", 0) * (settings.api_price_output_per_million or 0.0)
+        totals.get("uncached", 0) * p_input
+        + cached_total * p_cached
+        + totals.get("output_tokens", 0) * p_output
     ) / 1_000_000.0
     return {
         "electricity_cost": electricity,

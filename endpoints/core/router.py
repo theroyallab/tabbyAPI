@@ -442,7 +442,17 @@ async def usage_statistics(
     totals = usage_stats.query(period, model, start, end)
     series = usage_stats.series(period, model, start, end, granularity)
     stats_cfg = config.statistics
-    costs = estimate_costs(totals, stats_cfg)
+    if model:
+        costs = estimate_costs(totals, stats_cfg, model)
+    else:
+        # Price each model's share with its own override, then sum
+        api_total = 0.0
+        for name in usage_stats.models_for_period(period, start, end):
+            api_total += estimate_costs(
+                usage_stats.query(period, name, start, end), stats_cfg, name
+            )["api_cost"]
+        costs = estimate_costs(totals, stats_cfg)
+        costs["api_cost"] = api_total
     totals.update(costs)
     totals["enabled"] = usage_stats.enabled
     totals["period"] = period

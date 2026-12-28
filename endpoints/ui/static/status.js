@@ -1505,6 +1505,7 @@ function renderUsage() {
     usageStat("Cached (disk)", usageTokens(t.cached_disk), `${t.cached_disk.toLocaleString()} cached input tokens from disk`),
     usageStat("Cached total", usageTokens(t.cached_total), `${t.cached_total.toLocaleString()} cached input tokens`),
     usageStat("Uncached", usageTokens(t.uncached), `${t.uncached.toLocaleString()} input tokens processed`),
+    usageStat("Recomputed", usageTokens(t.recomputed_prefill || 0), `${(t.recomputed_prefill || 0).toLocaleString()} prefill tokens recomputed by requeue rounds after eviction`),
     usageStat("Output", usageTokens(t.output_tokens), `${t.output_tokens.toLocaleString()} output tokens`),
     usageStat("Total", usageTokens(t.total_tokens), `${t.total_tokens.toLocaleString()} input + output tokens`),
     usageStat("Cache hit rate", hit, "Cached input over all input, from cumulative counts"),

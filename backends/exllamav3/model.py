@@ -2713,42 +2713,91 @@ class ExllamaV3Container:
         sequences = max(len(getattr(inner, "sequences", []) or []), 1)
         return (pages * PAGE_SIZE + tokens) // sequences
 
-    def _cache_metrics_snapshot(self):
-        """Cumulative page-allocation counters, for the usage statistics' cache-tier split."""
+    def _cache_provenance_snapshot(self):
+        """Hash sets of complete pages per tier, taken before a job is enqueued.
+
+        Used to attribute the job's cached prefix to VRAM, system memory
+        or disk after its first allocation, without changing ExLlamaV3.
+        """
         try:
-            metrics = self.generator.generator.pagetable.metrics
-            return {
-                key: metrics.get(key, 0)
-                for key in ("alloc_cached_pages", "alloc_tier_pages", "alloc_disk_pages")
+            generator = self.generator.generator
+            pagetable = generator.pagetable
+            vram = {
+                page.phash
+                for pages in (pagetable.referenced_pages, pagetable.unreferenced_pages)
+                for page in pages.values()
+                if page.kv_position == PAGE_SIZE
             }
+            ram = set()
+            tier = getattr(generator, "cpu_page_cache", None) or getattr(pagetable, "cpu_tier", None)
+            if tier is not None:
+                ram = set(tier.entries)
+            disk = set()
+            disk_cache = getattr(generator, "disk_page_cache", None)
+            if disk_cache is not None:
+                try:
+                    with disk_cache._lock:
+                        disk = set(disk_cache.pages)
+                except Exception:
+                    disk = set()
+            return {"vram": vram, "ram": ram, "disk": disk}
         except Exception:
             return None
 
-    def _cache_tier_split(self, before, cached_total: int):
-        """Split cached prompt tokens into VRAM / system memory / disk.
+    def _classify_allocated_prefix(self, job, snapshot):
+        """Split the job's cached prefix into VRAM / RAM / disk by provenance.
 
-        The engine only reports the total per job, so the split is derived
-        from the pagetable counters' change since the job was enqueued. The
-        total is exact; the split is best-effort when other jobs allocate
-        concurrently. Disk pages are a subset of system-memory restorations.
+        Walks the allocated pages of the first sequence while they are
+        complete and classifies each by which tier's snapshot contained
+        its hash. The first allocation defines the logical cached split,
+        matching the finish chunk's cached_tokens (carried over requeues
+        via rq_cached). Partial-page tokens are attributed to VRAM:
+        partial copies come from GPU pages.
         """
-        if before is None or cached_total <= 0:
-            return cached_total, 0, 0
-        after = self._cache_metrics_snapshot()
-        if after is None:
-            return cached_total, 0, 0
-        ram = min(max(0, after["alloc_tier_pages"] - before["alloc_tier_pages"]) * PAGE_SIZE, cached_total)
-        disk = min(max(0, after["alloc_disk_pages"] - before["alloc_disk_pages"]) * PAGE_SIZE, ram)
-        return max(0, cached_total - ram), ram - disk, disk
+        if snapshot is None:
+            return None
+        inner = getattr(job, "job", None)
+        sequences = getattr(inner, "sequences", None) or []
+        if not sequences:
+            return None
+        vram = ram = disk = 0
+        for page in getattr(sequences[0], "allocated_pages", None) or []:
+            if getattr(page, "kv_position", 0) != PAGE_SIZE:
+                break
+            if page.phash in snapshot["vram"]:
+                vram += PAGE_SIZE
+            elif page.phash in snapshot["ram"]:
+                ram += PAGE_SIZE
+            elif page.phash in snapshot["disk"]:
+                disk += PAGE_SIZE
+            else:
+                # Evicted from every tier between snapshot and allocation
+                vram += PAGE_SIZE
+        partial = self._job_cached_tokens(job) - (vram + ram + disk)
+        if partial > 0:
+            vram += partial
+        return vram, ram, disk
 
-    def _record_usage_stats(self, outcome, prompt_tokens, cached_total, output_tokens, prompt_time, gen_time, before):
+    def _record_usage_stats(
+        self,
+        outcome,
+        prompt_tokens,
+        cached_total,
+        output_tokens,
+        prompt_time,
+        gen_time,
+        tier_split=None,
+        recomputed_prefill: int = 0,
+    ):
         """Persist one finished request, without ever breaking generation."""
         try:
             from common.usage_stats import usage_stats
 
             if not usage_stats.enabled:
                 return
-            vram, ram, disk = self._cache_tier_split(before, int(cached_total or 0))
+            if tier_split is None:
+                tier_split = (int(cached_total or 0), 0, 0)
+            vram, ram, disk = tier_split
             usage_stats.record_request(
                 getattr(self, "model_dir", None) and self.model_dir.name or "unknown",
                 outcome,
@@ -2759,11 +2808,12 @@ class ExllamaV3Container:
                 int(output_tokens or 0),
                 float(prompt_time or 0.0),
                 float(gen_time or 0.0),
+                recomputed_prefill=recomputed_prefill,
             )
         except Exception as exc:  # noqa: BLE001 - statistics must never break inference
             logger.debug(f"Usage statistics recording failed: {exc}")
 
-    def _record_usage_stats_from_finish(self, finish_chunk, before):
+    def _record_usage_stats_from_finish(self, finish_chunk, tier_split, recomputed_prefill: int = 0):
         outcome = "aborted" if finish_chunk.get("finish_reason") == "abort" else "completed"
         self._record_usage_stats(
             outcome,
@@ -2772,7 +2822,8 @@ class ExllamaV3Container:
             finish_chunk.get("gen_tokens"),
             finish_chunk.get("prompt_time"),
             finish_chunk.get("gen_time"),
-            before,
+            tier_split,
+            recomputed_prefill,
         )
 
     def _job_pending(self, job) -> bool:
@@ -3049,9 +3100,18 @@ class ExllamaV3Container:
         generation = {}
         job = None
         stats_error = None
-        # Snapshot for the persistent usage statistics' cache-tier split;
-        # only used when statistics recording is enabled
-        cache_metrics_before = self._cache_metrics_snapshot()
+        # Provenance snapshot for the persistent usage statistics' exact
+        # cache-tier split; only taken when statistics recording is enabled
+        stats_provenance = None
+        stats_first_split = None
+        stats_recomputed = 0
+        try:
+            from common.usage_stats import usage_stats as _usage_stats
+
+            if _usage_stats.enabled:
+                stats_provenance = self._cache_provenance_snapshot()
+        except Exception:  # noqa: BLE001 - statistics must never break inference
+            stats_provenance = None
         try:
             job = AsyncJob(
                 self.generator,
@@ -3126,6 +3186,22 @@ class ExllamaV3Container:
                     # The started event carries no counts; the job knows how
                     # much of its prompt was found in the cache at allocation
                     prefill_cached_tokens = self._job_cached_tokens(job)
+                    if stats_provenance is not None:
+                        if stats_first_split is None:
+                            # First allocation defines the logical cached
+                            # split recorded at request end
+                            stats_first_split = self._classify_allocated_prefix(
+                                job, stats_provenance
+                            )
+                        else:
+                            # Requeue round: the uncached part of this
+                            # round's prompt was recomputed prefill
+                            inner = getattr(job, "job", None)
+                            sequences = getattr(inner, "sequences", None) or []
+                            if sequences:
+                                stats_recomputed += max(
+                                    0, len(sequences[0].input_ids) - prefill_cached_tokens
+                                )
                     job_status.started(prefill_cached_tokens)
                     prefill_start_time = time.time()
                 elif stage == "prefill":
@@ -3318,7 +3394,9 @@ class ExllamaV3Container:
                     self.max_seq_len,
                 )
                 MetricsManager.record_finish(metrics_result)
-                self._record_usage_stats_from_finish(metrics_result, cache_metrics_before)
+                self._record_usage_stats_from_finish(
+                    metrics_result, stats_first_split, stats_recomputed
+                )
             elif stats_error is not None and job is not None:
                 # The request died before a finish chunk: keep the work that
                 # was actually done (cached prefill and generated tokens)
@@ -3330,5 +3408,6 @@ class ExllamaV3Container:
                     generated_tokens,
                     times.get("time_prefill", 0.0),
                     times.get("time_generate", 0.0),
-                    cache_metrics_before,
+                    stats_first_split,
+                    stats_recomputed,
                 )
