@@ -622,6 +622,23 @@ memory:
   # than cudaMallocAsync. Enable this to force the cudaMallocAsync backend instead.
   cuda_malloc_async: false
 
+# Persistent usage statistics on the status page. Recording is off by
+# default; when enabled, one aggregated row per finished request is written
+# to a local SQLite database (no prompts or responses are stored).
+statistics:
+  # Persist usage statistics across restarts and model loads (default: False).
+  enabled: false
+  # Database path (default: stats/usage.sqlite3 next to the server code).
+  # db_path:
+  # Average machine power draw in watts, for the estimated electricity cost.
+  # power_watts: 300
+  # Electricity price per kWh, for the estimated electricity cost.
+  # electricity_price_per_kwh: 0.35
+  # Hypothetical API prices per million tokens, for comparison only.
+  # api_price_input_per_million: 3.0
+  # api_price_cached_per_million: 0.3
+  # api_price_output_per_million: 15.0
+
 # Options for development and experimentation
 developer:
   # Skip Exllamav3 version check (default: False).

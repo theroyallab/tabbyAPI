@@ -2713,6 +2713,68 @@ class ExllamaV3Container:
         sequences = max(len(getattr(inner, "sequences", []) or []), 1)
         return (pages * PAGE_SIZE + tokens) // sequences
 
+    def _cache_metrics_snapshot(self):
+        """Cumulative page-allocation counters, for the usage statistics' cache-tier split."""
+        try:
+            metrics = self.generator.generator.pagetable.metrics
+            return {
+                key: metrics.get(key, 0)
+                for key in ("alloc_cached_pages", "alloc_tier_pages", "alloc_disk_pages")
+            }
+        except Exception:
+            return None
+
+    def _cache_tier_split(self, before, cached_total: int):
+        """Split cached prompt tokens into VRAM / system memory / disk.
+
+        The engine only reports the total per job, so the split is derived
+        from the pagetable counters' change since the job was enqueued. The
+        total is exact; the split is best-effort when other jobs allocate
+        concurrently. Disk pages are a subset of system-memory restorations.
+        """
+        if before is None or cached_total <= 0:
+            return cached_total, 0, 0
+        after = self._cache_metrics_snapshot()
+        if after is None:
+            return cached_total, 0, 0
+        ram = min(max(0, after["alloc_tier_pages"] - before["alloc_tier_pages"]) * PAGE_SIZE, cached_total)
+        disk = min(max(0, after["alloc_disk_pages"] - before["alloc_disk_pages"]) * PAGE_SIZE, ram)
+        return max(0, cached_total - ram), ram - disk, disk
+
+    def _record_usage_stats(self, outcome, prompt_tokens, cached_total, output_tokens, prompt_time, gen_time, before):
+        """Persist one finished request, without ever breaking generation."""
+        try:
+            from common.usage_stats import usage_stats
+
+            if not usage_stats.enabled:
+                return
+            vram, ram, disk = self._cache_tier_split(before, int(cached_total or 0))
+            usage_stats.record_request(
+                getattr(self, "model_dir", None) and self.model_dir.name or "unknown",
+                outcome,
+                int(prompt_tokens or 0),
+                vram,
+                ram,
+                disk,
+                int(output_tokens or 0),
+                float(prompt_time or 0.0),
+                float(gen_time or 0.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - statistics must never break inference
+            logger.debug(f"Usage statistics recording failed: {exc}")
+
+    def _record_usage_stats_from_finish(self, finish_chunk, before):
+        outcome = "aborted" if finish_chunk.get("finish_reason") == "abort" else "completed"
+        self._record_usage_stats(
+            outcome,
+            finish_chunk.get("prompt_tokens"),
+            finish_chunk.get("cached_tokens"),
+            finish_chunk.get("gen_tokens"),
+            finish_chunk.get("prompt_time"),
+            finish_chunk.get("gen_time"),
+            before,
+        )
+
     def _job_pending(self, job) -> bool:
         """
         Whether a job is in the engine's queue. A requeued job keeps its Job object
@@ -2985,6 +3047,11 @@ class ExllamaV3Container:
         in_reasoning = phases is not None and phases.reasoning
 
         generation = {}
+        job = None
+        stats_error = None
+        # Snapshot for the persistent usage statistics' cache-tier split;
+        # only used when statistics recording is enabled
+        cache_metrics_before = self._cache_metrics_snapshot()
         try:
             job = AsyncJob(
                 self.generator,
@@ -3208,7 +3275,8 @@ class ExllamaV3Container:
                     yield finish_chunk
 
         except CancelledError:
-            if not job.cancelled:
+            stats_error = "aborted"
+            if job is not None and not job.cancelled:
                 await job.cancel()
 
         except LoopDetectedError:
@@ -3216,6 +3284,7 @@ class ExllamaV3Container:
             raise
 
         except Exception as ex:
+            stats_error = "failed"
             await self._recover_from_generation_error(ex, job)
 
             if isinstance(ex, AssertionError) and "cannot be enqueued" in str(ex):
@@ -3249,3 +3318,17 @@ class ExllamaV3Container:
                     self.max_seq_len,
                 )
                 MetricsManager.record_finish(metrics_result)
+                self._record_usage_stats_from_finish(metrics_result, cache_metrics_before)
+            elif stats_error is not None and job is not None:
+                # The request died before a finish chunk: keep the work that
+                # was actually done (cached prefill and generated tokens)
+                times = self._job_times(job)
+                self._record_usage_stats(
+                    stats_error,
+                    context_len,
+                    prefill_cached_tokens,
+                    generated_tokens,
+                    times.get("time_prefill", 0.0),
+                    times.get("time_generate", 0.0),
+                    cache_metrics_before,
+                )

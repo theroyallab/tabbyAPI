@@ -216,3 +216,6 @@ openapi.json
 
 # Backup files
 *.bak
+
+# Persistent usage statistics database (runtime data)
+stats/

@@ -124,6 +124,39 @@
         <div id="cache-stats" class="cache-stats"></div>
       </div>
 
+      <div class="card" id="usage-card">
+        <div class="section-head">
+          <h2>Usage statistics</h2>
+          <span id="usage-state" class="muted"></span>
+        </div>
+        <div class="usage-controls">
+          <label>Period
+            <select id="usage-period">
+              <option value="since_model_load">Since last model load</option>
+              <option value="since_server_start">Since server start</option>
+              <option value="today">Today</option>
+              <option value="week">Week</option>
+              <option value="month">Month</option>
+              <option value="year">Year</option>
+              <option value="lifetime" selected>Lifetime</option>
+            </select>
+          </label>
+          <label>Model
+            <select id="usage-model"><option value="">All models</option></select>
+          </label>
+          <label class="usage-custom">From <input id="usage-start" type="datetime-local"></label>
+          <label class="usage-custom">To <input id="usage-end" type="datetime-local"></label>
+          <button id="usage-custom-btn" class="small-button" type="button">Custom range</button>
+        </div>
+        <div id="usage-totals" class="usage-totals"></div>
+        <figure class="chart">
+          <figcaption>History <span id="usage-chart-now" class="chart-now"></span></figcaption>
+          <canvas id="usage-chart" height="110"></canvas>
+        </figure>
+        <div id="usage-models" class="usage-models"></div>
+        <p id="usage-note" class="hint"></p>
+      </div>
+
       <div class="card">
         <div class="section-head">
           <h2>Requests</h2>

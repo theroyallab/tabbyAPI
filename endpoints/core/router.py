@@ -26,6 +26,7 @@ from common.health import HealthManager
 from common.optional_dependencies import package_version_info
 from common.status_display import job_text_enabled, status_display
 from common.metrics import MetricsManager
+from common.usage_stats import estimate_costs, usage_stats
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
 from endpoints.core.types.auth import AuthPermissionResponse
 from endpoints.core.types.download import DownloadRequest, DownloadResponse
@@ -62,6 +63,7 @@ from endpoints.core.types.status import (
     StatusJobText,
     StatusResponse,
 )
+from endpoints.core.types.usage_stats import UsageSeriesPoint, UsageStatsResponse, UsageTotals
 from endpoints.core.types.template import TemplateList, TemplateSwitchRequest
 from endpoints.core.types.token import (
     TokenDecodeRequest,
@@ -403,6 +405,55 @@ async def server_status(request: Request) -> StatusResponse:
             job["can_cancel"] = False
 
     return StatusResponse(**snapshot)
+
+
+@router.get("/v1/usage-stats", dependencies=[Depends(check_api_key)])
+async def usage_statistics(
+    period: str = "lifetime",
+    model: Optional[str] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    granularity: Optional[str] = None,
+) -> UsageStatsResponse:
+    """Persistent usage statistics, aggregated from hourly buckets.
+
+    Any API key can read them. Periods: lifetime, since_server_start,
+    since_model_load, today, week, month, year, or a custom range given
+    with start and end (epoch seconds). The model filter selects one
+    model or, when omitted, all models together. Cost figures are
+    estimates from the configured prices in config.yml.
+    """
+    if period not in {
+        "lifetime",
+        "since_server_start",
+        "since_model_load",
+        "today",
+        "week",
+        "month",
+        "year",
+        "custom",
+    }:
+        raise HTTPException(400, f"Unknown period: {period}")
+    if period == "custom" and (start is None or end is None or end <= start):
+        raise HTTPException(400, "Custom periods need start and end in epoch seconds")
+    if granularity not in (None, "hour", "day", "week", "month"):
+        raise HTTPException(400, f"Unknown granularity: {granularity}")
+
+    totals = usage_stats.query(period, model, start, end)
+    series = usage_stats.series(period, model, start, end, granularity)
+    stats_cfg = config.statistics
+    costs = estimate_costs(totals, stats_cfg)
+    totals.update(costs)
+    totals["enabled"] = usage_stats.enabled
+    totals["period"] = period
+    totals["model"] = model
+
+    return UsageStatsResponse(
+        totals=UsageTotals(**totals),
+        series=[UsageSeriesPoint(**point) for point in series],
+        models=usage_stats.models(),
+        first_record=usage_stats.first_record(),
+    )
 
 
 @router.get("/v1/status/jobs/{request_id}", dependencies=[Depends(check_admin_key)])

@@ -1,0 +1,213 @@
+"""Persistent usage statistics: SQLite store, aggregation, tier split, costs.
+
+No inference or live server is involved. Simulated requests go through the
+same record_request entry point the backend calls at request end.
+"""
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from common.config_models import StatisticsConfig
+from common.usage_stats import UsageStatsStore, estimate_costs
+
+
+def make_store(tmp, enabled=True):
+    store = UsageStatsStore(Path(tmp) / "usage.sqlite3")
+    store.configure(enabled, Path(tmp) / "usage.sqlite3")
+    return store
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = make_store(self.tmp.name)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def record(self, model="m1", outcome="completed", **kw):
+        base = dict(
+            input_tokens=1000,
+            cached_vram=600,
+            cached_ram=200,
+            cached_disk=0,
+            output_tokens=50,
+            prefill_seconds=0.5,
+            gen_seconds=1.0,
+        )
+        base.update(kw)
+        self.store.record_request(model, outcome, **base)
+
+    def test_disabled_store_records_nothing(self):
+        self.store.configure(False, Path(self.tmp.name) / "usage.sqlite3")
+        self.record()
+        self.assertEqual(self.store.query("lifetime")["requests"], 0)
+
+    def test_completed_request_totals(self):
+        self.record()
+        totals = self.store.query("lifetime")
+        self.assertEqual(totals["requests"], 1)
+        self.assertEqual(totals["input_tokens"], 1000)
+        self.assertEqual(totals["cached_vram"], 600)
+        self.assertEqual(totals["cached_ram"], 200)
+        self.assertEqual(totals["cached_total"], 800)
+        self.assertEqual(totals["uncached"], 200)
+        self.assertEqual(totals["output_tokens"], 50)
+        self.assertEqual(totals["total_tokens"], 1050)
+        self.assertAlmostEqual(totals["hit_rate"], 0.8)
+        self.assertAlmostEqual(totals["prefill_tps"], 400.0)
+        self.assertAlmostEqual(totals["gen_tps"], 50.0)
+
+    def test_failed_and_aborted_are_separate(self):
+        self.record(outcome="failed", input_tokens=10, cached_vram=0, cached_ram=0, output_tokens=3)
+        self.record(outcome="aborted", input_tokens=20, cached_vram=10, cached_ram=0, output_tokens=5)
+        totals = self.store.query("lifetime")
+        self.assertEqual(totals["requests"], 0)
+        self.assertEqual(totals["failed"], 1)
+        self.assertEqual(totals["aborted"], 1)
+        # Aborted work still counts its tokens
+        self.assertEqual(totals["input_tokens"], 30)
+        self.assertEqual(totals["output_tokens"], 8)
+
+    def test_hit_rate_is_cumulative_not_averaged(self):
+        self.record(input_tokens=100, cached_vram=100, cached_ram=0, output_tokens=1)
+        self.record(input_tokens=1000, cached_vram=0, cached_ram=0, output_tokens=1)
+        # Cumulative: 100 / 1100, not the mean of 100% and 0%
+        self.assertAlmostEqual(self.store.query("lifetime")["hit_rate"], 100 / 1100)
+
+    def test_model_filter_and_all_models(self):
+        self.record(model="m1", input_tokens=100, output_tokens=10)
+        self.record(model="m2", input_tokens=200, output_tokens=20)
+        self.assertEqual(self.store.query("lifetime", "m1")["input_tokens"], 100)
+        self.assertEqual(self.store.query("lifetime", "m2")["input_tokens"], 200)
+        self.assertEqual(self.store.query("lifetime")["input_tokens"], 300)
+
+    def test_period_bounds_and_custom_range(self):
+        now = time.time()
+        self.record(when=now - 3600 * 30)
+        self.record(when=now - 60)
+        self.assertEqual(self.store.query("today")["requests"], 1)
+        self.assertEqual(self.store.query("lifetime")["requests"], 2)
+        custom = self.store.query("custom", start=now - 7200, end=now + 60)
+        self.assertEqual(custom["requests"], 1)
+
+    def test_series_aggregates_by_granularity(self):
+        now = time.time()
+        self.record(when=now - 3600)
+        self.record(when=now - 60)
+        points = self.store.series("today", granularity="hour")
+        self.assertEqual(len(points), 2)
+        self.assertEqual(sum(p["input_tokens"] for p in points), 2000)
+        day_points = self.store.series("week", granularity="day")
+        self.assertEqual(len(day_points), 1)
+
+    def test_model_load_unload_and_lifetime_summary(self):
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        time.sleep(0.01)
+        self.store.record_model_unload()
+        self.store.record_model_load("m1")
+        summary = {m["model"]: m for m in self.store.models()}
+        self.assertEqual(summary["m1"]["loads"], 2)
+        self.assertEqual(summary["m1"]["requests"], 1)
+        self.assertGreater(summary["m1"]["loaded_seconds"], 0)
+        self.assertGreater(summary["m1"]["inference_seconds"], 0)
+
+    def test_since_model_load_and_server_start(self):
+        # Buckets are hourly, so the request counted for the load window is
+        # placed in an earlier hour than the second load
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        self.assertEqual(self.store.query("since_server_start")["requests"], 1)
+        self.assertEqual(self.store.query("since_model_load")["requests"], 1)
+        self.record(model="m1", when=time.time() - 3600)
+        self.assertEqual(self.store.query("lifetime")["requests"], 2)
+        time.sleep(0.01)
+        self.store.record_model_load("m2")
+        # Only the request in the current hour is inside the new window
+        self.assertEqual(self.store.query("since_model_load")["requests"], 1)
+
+    def test_persistence_across_reopen(self):
+        self.record()
+        self.store.close()
+        reopened = make_store(self.tmp.name)
+        try:
+            self.assertEqual(reopened.query("lifetime")["requests"], 1)
+            self.assertIsNotNone(reopened.first_record())
+        finally:
+            reopened.close()
+
+    def test_concurrent_recording(self):
+        def worker():
+            for _ in range(25):
+                self.record(input_tokens=10, cached_vram=5, cached_ram=0, output_tokens=1)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        totals = self.store.query("lifetime")
+        self.assertEqual(totals["requests"], 100)
+        self.assertEqual(totals["input_tokens"], 1000)
+
+    def test_estimate_costs(self):
+        cfg = StatisticsConfig(
+            power_watts=300,
+            electricity_price_per_kwh=0.35,
+            api_price_input_per_million=3.0,
+            api_price_cached_per_million=0.3,
+            api_price_output_per_million=15.0,
+        )
+        totals = {
+            "prefill_seconds": 3600.0,
+            "gen_seconds": 0.0,
+            "uncached": 1_000_000,
+            "cached_vram": 500_000,
+            "cached_ram": 500_000,
+            "cached_disk": 0,
+            "output_tokens": 100_000,
+        }
+        costs = estimate_costs(totals, cfg)
+        self.assertTrue(costs["estimate"])
+        self.assertAlmostEqual(costs["electricity_kwh"], 0.3)
+        self.assertAlmostEqual(costs["electricity_cost"], 0.105)
+        self.assertAlmostEqual(costs["api_cost"], 3.0 + 0.3 + 1.5)
+
+    def test_estimate_costs_without_settings_is_zero(self):
+        costs = estimate_costs({"prefill_seconds": 10.0, "gen_seconds": 10.0}, StatisticsConfig())
+        self.assertEqual(costs["electricity_cost"], 0.0)
+        self.assertEqual(costs["api_cost"], 0.0)
+
+
+class TierSplitTests(unittest.TestCase):
+    def _container(self, metrics):
+        from backends.exllamav3.model import ExllamaV3Container
+
+        container = object.__new__(ExllamaV3Container)
+        container.generator = SimpleNamespace(
+            generator=SimpleNamespace(pagetable=SimpleNamespace(metrics=metrics))
+        )
+        return container
+
+    def test_split_uses_counter_deltas(self):
+        before = {"alloc_cached_pages": 10, "alloc_tier_pages": 2, "alloc_disk_pages": 1}
+        after = {"alloc_cached_pages": 20, "alloc_tier_pages": 5, "alloc_disk_pages": 2}
+        container = self._container(after)
+        # 3 tier pages (768 tokens) of which 1 from disk (256), total cached 1000
+        vram, ram, disk = container._cache_tier_split(before, 1000)
+        self.assertEqual((vram, ram, disk), (232, 512, 256))
+
+    def test_split_without_snapshot_is_all_vram(self):
+        container = self._container({})
+        self.assertEqual(container._cache_tier_split(None, 500), (500, 0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

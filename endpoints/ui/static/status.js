@@ -62,6 +62,12 @@ const state = {
   lastCounters: null,
   // The job shown in the inspector: {id, text, length, finished, prompt}
   inspect: null,
+  // Persistent usage statistics: last fetch, and the selected period/model
+  usage: null,
+  usageFetchedAt: 0,
+  usagePeriod: "lifetime",
+  usageModel: "",
+  usageCustom: null,
 };
 
 // Shared with the chat client, which used to load models itself
@@ -1227,6 +1233,7 @@ async function poll() {
       // A server that stopped keeping request text (restarted with the option off)
       if (state.inspect && data.job_text === false) closeInspector();
       renderLive();
+      fetchUsage();
       if (state.inspect) await pollInspect();
     } catch (e) {
       setPollState(false, e.message);
@@ -1431,6 +1438,152 @@ function renderCache() {
     );
   }
   box.replaceChildren(...rows);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent usage statistics
+
+function usageTokens(n) {
+  // Short form with the exact value on hover
+  return el("span", { title: n.toLocaleString() }, fmtCount(n));
+}
+
+function usageStat(label, value, title) {
+  return el("div", { class: "usage-stat", title: title || "" },
+    el("div", { class: "usage-stat-value" }, value),
+    el("div", { class: "usage-stat-label" }, label));
+}
+
+async function fetchUsage() {
+  const now = performance.now();
+  if (now - state.usageFetchedAt < 5000) return;
+  state.usageFetchedAt = now;
+  if (!state.permission) return;
+  try {
+    const params = new URLSearchParams();
+    if (state.usageCustom) {
+      params.set("period", "custom");
+      params.set("start", String(Math.floor(new Date(state.usageCustom.start).getTime() / 1000)));
+      params.set("end", String(Math.floor(new Date(state.usageCustom.end).getTime() / 1000)));
+    } else {
+      params.set("period", state.usagePeriod);
+    }
+    if (state.usageModel) params.set("model", state.usageModel);
+    state.usage = await (await api(`/v1/usage-stats?${params}`)).json();
+    renderUsage();
+  } catch (e) {
+    // Keep the last good data; the poll loop retries
+  }
+}
+
+function renderUsage() {
+  const box = $("usage-totals");
+  const modelsBox = $("usage-models");
+  const note = $("usage-note");
+  const data = state.usage;
+  if (!data) {
+    box.replaceChildren(el("span", { class: "muted" }, "Loading…"));
+    return;
+  }
+  const t = data.totals;
+  $("usage-state").textContent = t.enabled ? "recording" : "disabled in config.yml";
+  if (!t.enabled) {
+    box.replaceChildren(el("span", { class: "muted" },
+      "Enable statistics.enabled in config.yml to record persistent usage statistics."));
+    modelsBox.replaceChildren();
+    note.textContent = "";
+    return;
+  }
+  const hit = t.hit_rate === null || t.hit_rate === undefined ? "–" : `${Math.round(t.hit_rate * 100)}%`;
+  box.replaceChildren(
+    usageStat("Completed", fmtCount(t.requests), `${t.requests.toLocaleString()} completed requests`),
+    usageStat("Failed", fmtCount(t.failed), `${t.failed.toLocaleString()} failed requests`),
+    usageStat("Aborted", fmtCount(t.aborted), `${t.aborted.toLocaleString()} aborted requests`),
+    usageStat("Input", usageTokens(t.input_tokens), `${t.input_tokens.toLocaleString()} input tokens`),
+    usageStat("Cached (VRAM)", usageTokens(t.cached_vram), `${t.cached_vram.toLocaleString()} cached input tokens from VRAM`),
+    usageStat("Cached (RAM)", usageTokens(t.cached_ram), `${t.cached_ram.toLocaleString()} cached input tokens from system memory`),
+    usageStat("Cached (disk)", usageTokens(t.cached_disk), `${t.cached_disk.toLocaleString()} cached input tokens from disk`),
+    usageStat("Cached total", usageTokens(t.cached_total), `${t.cached_total.toLocaleString()} cached input tokens`),
+    usageStat("Uncached", usageTokens(t.uncached), `${t.uncached.toLocaleString()} input tokens processed`),
+    usageStat("Output", usageTokens(t.output_tokens), `${t.output_tokens.toLocaleString()} output tokens`),
+    usageStat("Total", usageTokens(t.total_tokens), `${t.total_tokens.toLocaleString()} input + output tokens`),
+    usageStat("Cache hit rate", hit, "Cached input over all input, from cumulative counts"),
+    usageStat("Prefill", t.prefill_tps === null ? "–" : `${fmtRate(t.prefill_tps)} T/s`, "Uncached input per second, cumulative"),
+    usageStat("Generation", t.gen_tps === null ? "–" : `${fmtRate(t.gen_tps)} T/s`, "Output tokens per second, cumulative"),
+  );
+  const costs = [];
+  if (t.electricity_cost !== null && t.electricity_cost !== undefined) {
+    costs.push(`Estimated electricity: ${t.electricity_cost.toFixed(2)} (est. ${t.electricity_kwh.toFixed(3)} kWh busy time)`);
+  }
+  if (t.api_cost !== null && t.api_cost !== undefined) {
+    costs.push(`Hypothetical API cost: ${t.api_cost.toFixed(2)} at the configured prices`);
+  }
+  note.textContent = costs.length ? costs.join(" · ") + " — estimates only." : "";
+  drawUsageChart(data.series || []);
+  modelsBox.replaceChildren(
+    ...(data.models || []).map((m) =>
+      el("div", { class: "usage-model-row" },
+        el("span", { class: "usage-model-name" }, m.model),
+        el("span", {}, `${m.loads.toLocaleString()} loads`),
+        el("span", {}, `loaded ${fmtDuration(m.loaded_seconds)}`),
+        el("span", {}, `inference ${fmtDuration(m.inference_seconds)}`),
+        el("span", {}, `${fmtCount(m.input_tokens)} in / ${fmtCount(m.output_tokens)} out`),
+        el("span", {}, m.prefill_tps === null ? "–" : `${fmtRate(m.prefill_tps)} T/s prefill`),
+        el("span", {}, m.gen_tps === null ? "–" : `${fmtRate(m.gen_tps)} T/s gen`),
+      )),
+  );
+  // Keep the model filter in sync with what the server knows about
+  const select = $("usage-model");
+  const wanted = new Set(["", ...(data.models || []).map((m) => m.model)]);
+  if (select.options.length !== wanted.size || [...select.options].some((o) => !wanted.has(o.value))) {
+    select.replaceChildren(
+      el("option", { value: "" }, "All models"),
+      ...[...wanted].filter((v) => v).map((v) => el("option", { value: v }, v)),
+    );
+    select.value = state.usageModel;
+  }
+}
+
+function drawUsageChart(series) {
+  const canvas = $("usage-chart");
+  if (!canvas || !series.length) {
+    $("usage-chart-now").textContent = "";
+    return;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const pad = { left: 44, right: 6, top: 6, bottom: 4 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const peak = Math.max(1, ...series.map((p) => p.total_tokens));
+  const y = (v) => pad.top + plotH * (1 - v / peak);
+  ctx.font = `10px ${cssVar("--sans", "sans-serif")}`;
+  ctx.fillStyle = cssVar("--fg-muted", "#888");
+  ctx.fillText(fmtCount(peak), 4, pad.top + 8);
+  ctx.fillText("0", 4, pad.top + plotH);
+  ctx.strokeStyle = cssVar("--border", "rgba(0,0,0,0.1)");
+  ctx.beginPath();
+  ctx.moveTo(pad.left, pad.top + plotH);
+  ctx.lineTo(pad.left + plotW, pad.top + plotH);
+  ctx.stroke();
+  const slot = plotW / series.length;
+  const barW = Math.max(1, slot * 0.7);
+  ctx.fillStyle = cssVar("--accent", "#c2410c");
+  for (const [i, p] of series.entries()) {
+    const x = pad.left + i * slot + (slot - barW) / 2;
+    ctx.fillRect(x, y(p.total_tokens), barW, pad.top + plotH - y(p.total_tokens));
+  }
+  const last = series[series.length - 1];
+  $("usage-chart-now").textContent = `latest ${fmtCount(last.total_tokens)} tokens`;
 }
 
 function jobProgress(job) {
@@ -1795,10 +1948,36 @@ function bindEvents() {
   document.addEventListener("visibilitychange", () => !document.hidden && poll());
 }
 
+function bindUsageControls() {
+  $("usage-period").addEventListener("change", (e) => {
+    state.usagePeriod = e.target.value;
+    state.usageCustom = null;
+    state.usageFetchedAt = 0;
+    fetchUsage();
+  });
+  $("usage-model").addEventListener("change", (e) => {
+    state.usageModel = e.target.value;
+    state.usageFetchedAt = 0;
+    fetchUsage();
+  });
+  $("usage-custom-btn").addEventListener("click", () => {
+    const start = $("usage-start").value;
+    const end = $("usage-end").value;
+    if (!start || !end || new Date(end) <= new Date(start)) {
+      alert("Pick a start before the end for a custom range.");
+      return;
+    }
+    state.usageCustom = { start, end };
+    state.usageFetchedAt = 0;
+    fetchUsage();
+  });
+}
+
 async function init() {
   takeKeyFromLink();
   applyTheme();
   bindEvents();
+  bindUsageControls();
   renderModelInfo();
   renderLive();
   await connect();

@@ -204,6 +204,12 @@ async def unload_model(skip_wait: bool = False, shutdown: bool = False):
     await container.unload(skip_wait=skip_wait, shutdown=shutdown)
     container = None
     sampling.clear_model_overrides()
+    try:
+        from common.usage_stats import usage_stats
+
+        usage_stats.record_model_unload()
+    except Exception:  # noqa: BLE001 - statistics must never break unloading
+        pass
 
 
 async def unload_failed_container(failed_container, exc: Exception):
@@ -341,6 +347,13 @@ async def load_model_gen(model_path: pathlib.Path, request_wins: bool = False, *
                 raise
             finally:
                 progress.stop()
+
+        try:
+            from common.usage_stats import usage_stats
+
+            usage_stats.record_model_load(new_container.model_dir.name)
+        except Exception:  # noqa: BLE001 - statistics must never break loading
+            pass
 
         # Sampler overrides for this model, replacing the previous model's layer
         model_defaults = generation_config_defaults(
