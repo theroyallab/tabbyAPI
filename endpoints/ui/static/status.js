@@ -76,7 +76,7 @@ const state = {
   inspect: null,
   // Persistent usage statistics: last fetch, and the selected period/model
   usage: null,
-  usageFetchedAt: 0,
+  usageFetchedAt: -Infinity,
   usagePeriod: "lifetime",
   usageModel: "",
   usageCustom: null,
@@ -85,7 +85,7 @@ const state = {
   usageView: null,
   // Collapsible card state, persisted in local storage; default collapsed
   usageExpanded: load("usage-expanded", false),
-  usageTodayFetchedAt: 0,
+  usageTodayFetchedAt: -Infinity,
 };
 
 // Shared with the chat client, which used to load models itself
@@ -1511,10 +1511,17 @@ async function fetchUsage(force = false) {
   if (!state.permission || !state.usageExpanded) return;
   if (!state.usageView) state.usageView = usageBaseView();
   try {
-    state.usage = await (await api(`/v1/usage-stats?${usageViewParams()}`)).json();
+    const response = await api(`/v1/usage-stats?${usageViewParams()}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state.usage = await response.json();
     renderUsage();
   } catch (e) {
-    // Keep the last good data; the poll loop retries
+    // Show a clear message instead of an empty card, and retry on the next poll
+    const box = $("usage-totals");
+    if (box && !state.usage) {
+      box.replaceChildren(el("span", { class: "muted" },
+        "Usage statistics are unavailable (the server may be an older version or recording is disabled)."));
+    }
   }
 }
 
@@ -1534,7 +1541,7 @@ function setUsageExpanded(expanded) {
     state.usageFetchedAt = 0;
     fetchUsage(true);
   } else {
-    state.usageTodayFetchedAt = 0;
+    state.usageTodayFetchedAt = -Infinity;
     fetchUsageCollapsed();
   }
 }
@@ -1568,7 +1575,11 @@ function renderUsage() {
     return;
   }
   const t = data.totals;
-  $("usage-state").textContent = t.enabled ? "recording" : "disabled in config.yml";
+  if (!t) {
+    box.replaceChildren(el("span", { class: "muted" },
+      "Usage statistics are unavailable from this server version. Update TabbyAPI to see them."));
+    return;
+  }
   if (!t.enabled) {
     box.replaceChildren(el("span", { class: "muted" },
       "Enable statistics.enabled in config.yml to record persistent usage statistics."));
@@ -1681,7 +1692,9 @@ function renderUsageChart(data) {
   let intervals;
   if (view.kind === "period") {
     const t = data.totals;
-    intervals = intervalSequence(Math.floor(t.period_start), Math.floor(t.period_end), granularity);
+    // Lifetime starts at epoch 0; never draw intervals before the first record
+    const from = Math.max(Math.floor(t.period_start), Math.floor(data.first_record ?? 0));
+    intervals = intervalSequence(from, Math.floor(t.period_end), granularity);
   } else {
     intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
   }
