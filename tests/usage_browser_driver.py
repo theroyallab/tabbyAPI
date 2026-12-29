@@ -47,10 +47,12 @@ def main(base: str) -> int:
             "() => document.querySelector('#usage-today').textContent.includes('today')"
         )
         page.click("#usage-toggle")
-        page.wait_for_function("() => !document.querySelector('#usage-body').hidden")
+        page.wait_for_function(
+            "() => !document.querySelector('#usage-body').hidden"
+            " && getComputedStyle(document.querySelector('#usage-chevron')).transform !== 'none'"
+        )
         check(
-            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true"
-            and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") != "none",
+            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true",
             "expanded: chevron rotated 180deg (points up)",
         )
         page.wait_for_selector(".usage-stat")
@@ -101,13 +103,15 @@ def main(base: str) -> int:
             # Full page reload, then re-select the period and re-verify
             page.reload()
             page.wait_for_selector("#usage-toggle")
+            # Wait for the app to boot and fetch (proves the controls are bound)
+            page.wait_for_selector(".usage-stat")
             if page.eval_on_selector("#usage-body", "el => el.hidden"):
                 page.click("#usage-toggle")
-            check(
-                page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true"
-                and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") != "none",
-                f"{period}: expanded state and chevron rotation survive reload",
+            page.wait_for_function(
+                "() => document.querySelector('#usage-toggle').getAttribute('aria-expanded') === 'true'"
+                " && getComputedStyle(document.querySelector('#usage-chevron')).transform !== 'none'"
             )
+            check(True, f"{period}: expanded state and chevron rotation survive reload")
             page.select_option("#usage-period", period)
             page.wait_for_function(
                 "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"

@@ -6,6 +6,7 @@ import {
   derivedMetrics,
   drillTarget,
   fmtAxis,
+  fmtCount,
   granularityForSpan,
   intervalCosts,
   intervalLabel,
@@ -80,6 +81,20 @@ test("niceTicks scales to k/M/B magnitudes", () => {
   const { ticks, top } = niceTicks(1_860_000_000, 4);
   assert.ok(top >= 1_860_000_000);
   assert.ok(ticks.length <= 6);
+});
+
+test("fmtAxis and fmtCount cover T and Q tiers", () => {
+  assert.equal(fmtAxis(1e12), "1T");
+  assert.equal(fmtAxis(2.5e12), "2.5T");
+  assert.equal(fmtAxis(1e15), "1Q");
+  assert.equal(fmtAxis(3.2e15), "3.2Q");
+  assert.equal(fmtAxis(999_000_000_000), "999B");
+  assert.equal(fmtCount(999), "999");
+  assert.equal(fmtCount(12_345), "12.3k");
+  assert.equal(fmtCount(1_000_000), "1.00M");
+  assert.equal(fmtCount(1.5e12), "1.50T");
+  assert.equal(fmtCount(2.5e15), "2.50Q");
+  assert.equal(fmtCount(null), "–");
 });
 
 test("thinStride thins labels without dropping data", () => {
