@@ -59,8 +59,17 @@ def main() -> None:
     ]
     for i, (inp, vram, ram, out, when) in enumerate(seeds):
         store.record_request(
-            "test-model", "completed", inp, vram, ram, 0, out, 0.5, 1.0,
-            recomputed_prefill=10 * i, when=when,
+            "test-model",
+            "completed",
+            inp,
+            vram,
+            ram,
+            0,
+            out,
+            0.5,
+            1.0,
+            recomputed_prefill=10 * i,
+            when=when,
         )
     store.record_request("test-model", "aborted", 300, 100, 0, 0, 5, 0.1, 0.2, when=now)
     us.usage_stats = store
@@ -70,8 +79,11 @@ def main() -> None:
         core_router.config.statistics = StatisticsConfig(enabled=True)
     else:
         core_router.config.statistics = StatisticsConfig(
-            enabled=True, power_watts=300, electricity_price_per_kwh=0.35,
-            api_price_input_per_million=3.0, api_price_cached_per_million=0.3,
+            enabled=True,
+            power_watts=300,
+            electricity_price_per_kwh=0.35,
+            api_price_input_per_million=3.0,
+            api_price_cached_per_million=0.3,
             api_price_output_per_million=15.0,
         )
     app = FastAPI()

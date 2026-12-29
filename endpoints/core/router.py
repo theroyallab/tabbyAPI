@@ -456,9 +456,9 @@ async def usage_statistics(
         api_total = 0.0
         api_configured = False
         for name in usage_stats.models_for_period(period, start, end):
-            cost = estimate_costs(
-                usage_stats.query(period, name, start, end), stats_cfg, name
-            )["api_cost"]
+            cost = estimate_costs(usage_stats.query(period, name, start, end), stats_cfg, name)[
+                "api_cost"
+            ]
             if cost is not None:
                 api_total += cost
                 api_configured = True

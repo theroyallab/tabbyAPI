@@ -37,12 +37,8 @@ class UsageStatsEndpointTests(unittest.TestCase):
         self.store.start_server()
         self.store.record_model_load("m1")
         now = time.time()
-        self.store.record_request(
-            "m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, when=now
-        )
-        self.store.record_request(
-            "m2", "completed", 2000, 1000, 0, 0, 100, 1.0, 2.0, when=now
-        )
+        self.store.record_request("m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, when=now)
+        self.store.record_request("m2", "completed", 2000, 1000, 0, 0, 100, 1.0, 2.0, when=now)
 
     def tearDown(self):
         self.store.close()
@@ -88,8 +84,15 @@ class UsageStatsEndpointTests(unittest.TestCase):
             api_price_cached_per_million=0.3,
             api_price_output_per_million=15.0,
         )
-        for period in ("today", "week", "month", "year", "lifetime",
-                       "since_server_start", "since_model_load"):
+        for period in (
+            "today",
+            "week",
+            "month",
+            "year",
+            "lifetime",
+            "since_server_start",
+            "since_model_load",
+        ):
             resp = call_endpoint(self.store, cfg, period=period)
             self.assertIsNotNone(resp.totals.electricity_cost, period)
             self.assertIsNotNone(resp.totals.api_cost, period)
@@ -130,9 +133,13 @@ class UsageStatsEndpointTests(unittest.TestCase):
             api_price_output_per_million=15.0,
         )
         self.store.record_model_load("m1")
-        self.store.record_request("m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, when=time.time())
+        self.store.record_request(
+            "m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, when=time.time()
+        )
         self.store.record_model_load("m2")
-        self.store.record_request("m2", "completed", 2000, 1000, 0, 0, 100, 1.0, 2.0, when=time.time())
+        self.store.record_request(
+            "m2", "completed", 2000, 1000, 0, 0, 100, 1.0, 2.0, when=time.time()
+        )
         resp = call_endpoint(self.store, cfg, period="since_model_load")
         self.assertEqual(resp.totals.input_tokens, 2000)
         # Only m2's share: uncached 1000 * 3 + cached 1000 * 0.3 + out 100 * 15
@@ -152,7 +159,6 @@ class UsageStatsEndpointTests(unittest.TestCase):
         self.assertIsNone(resp.first_record)
         self.assertEqual(resp.series, [])
         self.assertEqual(resp.totals.requests, 0)
-
 
     def test_parallel_requests_busy_time_union(self):
         # Two overlapping active requests count as one busy interval:

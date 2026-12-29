@@ -41,8 +41,12 @@ def main(base: str) -> int:
                 "empty store: no chart rows",
             )
             check(
-                all(t in ("0", "–") for t in page.eval_on_selector_all(
-                    ".usage-stat-value", "els => els.map(e => e.textContent)")),
+                all(
+                    t in ("0", "–")
+                    for t in page.eval_on_selector_all(
+                        ".usage-stat-value", "els => els.map(e => e.textContent)"
+                    )
+                ),
                 "empty store: zero totals",
             )
             browser.close()
@@ -53,13 +57,17 @@ def main(base: str) -> int:
         )
         check(
             page.eval_on_selector("#usage-card", "el => el.previousElementSibling?.id") == "tiles"
-            or page.eval_on_selector("#usage-card", "el => el === el.parentElement.firstElementChild"),
+            or page.eval_on_selector(
+                "#usage-card", "el => el === el.parentElement.firstElementChild"
+            ),
             "usage card is the first element of the live pane",
         )
         check(page.eval_on_selector("#usage-body", "el => el.hidden"), "collapsed by default")
         check(
-            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "false"
-            and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") == "none",
+            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')")
+            == "false"
+            and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform")
+            == "none",
             "collapsed: chevron points down (no rotation)",
         )
         page.wait_for_function(
@@ -71,7 +79,8 @@ def main(base: str) -> int:
             " && getComputedStyle(document.querySelector('#usage-chevron')).transform !== 'none'"
         )
         check(
-            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true",
+            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')")
+            == "true",
             "expanded: chevron rotated 180deg (points up)",
         )
         page.wait_for_selector(".usage-stat")
@@ -83,8 +92,10 @@ def main(base: str) -> int:
         if os.environ.get("USAGE_TEST_NO_COSTS"):
             check(note == "", f"no cost estimates without configuration: {note!r}")
         else:
-            check("electricity" in note and "API cost" in note,
-                  f"configured cost estimates are shown: {note!r}")
+            check(
+                "electricity" in note and "API cost" in note,
+                f"configured cost estimates are shown: {note!r}",
+            )
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
         )
@@ -103,8 +114,15 @@ def main(base: str) -> int:
         tip = page.inner_text("#usage-tooltip")
         check("Total tokens" in tip and "Cache hit rate" in tip, "tooltip shows details")
         # Every period filter must render totals and chart rows with data
-        for period in ["today", "week", "month", "year", "lifetime",
-                       "since_server_start", "since_model_load"]:
+        for period in [
+            "today",
+            "week",
+            "month",
+            "year",
+            "lifetime",
+            "since_server_start",
+            "since_model_load",
+        ]:
             page.select_option("#usage-period", period)
             page.wait_for_function(
                 "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
@@ -117,11 +135,14 @@ def main(base: str) -> int:
                 page.eval_on_selector(
                     "#usage-chart",
                     "el => el._usageRows.filter(r => r.point).reduce((s, r) => s + r.point.total_tokens, 0)",
-                ) > 0,
+                )
+                > 0,
                 f"{period}: chart rows carry tokens",
             )
-            check("test-model" in page.inner_text("#usage-models"),
-                  f"{period}: model breakdown shows seeded model")
+            check(
+                "test-model" in page.inner_text("#usage-models"),
+                f"{period}: model breakdown shows seeded model",
+            )
             # Full page reload, then re-select the period and re-verify
             page.reload()
             page.wait_for_selector("#usage-toggle")
@@ -142,9 +163,11 @@ def main(base: str) -> int:
                 page.eval_on_selector(
                     "#usage-chart",
                     "el => el._usageRows.filter(r => r.point).reduce((s, r) => s + r.point.total_tokens, 0)",
-                ) > 0,
+                )
+                > 0,
                 f"{period}: chart rows after reload",
             )
+
         # Custom range: applying a valid range selects "custom" in the
         # period dropdown; predefined periods disable the date fields;
         # re-selecting custom restores the last values; invalid dates
@@ -164,39 +187,57 @@ def main(base: str) -> int:
             )
 
         page.select_option("#usage-period", "lifetime")
-        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.length > 0")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
+        )
         set_range(2, 1)
         page.click("#usage-custom-btn")
         page.wait_for_function(
             "() => document.querySelector('#usage-period').value === 'custom' "
             "&& document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
         )
-        check("test-model" in page.inner_text("#usage-models"),
-              "custom range: model breakdown follows the range")
+        check(
+            "test-model" in page.inner_text("#usage-models"),
+            "custom range: model breakdown follows the range",
+        )
         page.select_option("#usage-period", "week")
-        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.length > 0")
-        check(page.eval_on_selector("#usage-period", "el => el.value") == "week",
-              "predefined period deactivates the custom filter")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
+        )
+        check(
+            page.eval_on_selector("#usage-period", "el => el.value") == "week",
+            "predefined period deactivates the custom filter",
+        )
         page.select_option("#usage-period", "custom")
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
         )
-        check(page.eval_on_selector("#usage-start", "el => el.value") != ""
-              and page.eval_on_selector("#usage-end", "el => el.value") != "",
-              "re-selecting custom restores last date values")
+        check(
+            page.eval_on_selector("#usage-start", "el => el.value") != ""
+            and page.eval_on_selector("#usage-end", "el => el.value") != "",
+            "re-selecting custom restores last date values",
+        )
         set_range(1, -1)  # end before start: invalid
         page.click("#usage-custom-btn")
-        check(not page.eval_on_selector("#usage-custom-error", "el => el.hidden")
-              and page.eval_on_selector("#usage-period", "el => el.value") == "custom",
-              "invalid range keeps active period and shows an error")
+        check(
+            not page.eval_on_selector("#usage-custom-error", "el => el.hidden")
+            and page.eval_on_selector("#usage-period", "el => el.value") == "custom",
+            "invalid range keeps active period and shows an error",
+        )
         set_range(-48, 49)  # future range: no data
         page.click("#usage-custom-btn")
         page.wait_for_function(
             "() => document.querySelector('#usage-models').textContent.includes('No model activity')"
         )
-        check(all(t in ("0", "–") for t in page.eval_on_selector_all(
-            ".usage-stat-value", "els => els.map(e => e.textContent)")),
-            "future range shows zero totals, not lifetime data")
+        check(
+            all(
+                t in ("0", "–")
+                for t in page.eval_on_selector_all(
+                    ".usage-stat-value", "els => els.map(e => e.textContent)"
+                )
+            ),
+            "future range shows zero totals, not lifetime data",
+        )
         page.wait_for_function(
             "() => document.querySelector('#usage-today').textContent.includes('today:')"
         )
@@ -204,13 +245,15 @@ def main(base: str) -> int:
         # Metric switch: generation speed must switch to single bars
         # with a T/s axis and no cache legend, and survive period changes
         page.select_option("#usage-period", "today")
-        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)")
-        page.select_option("#usage-metric", "gen_tps")
         page.wait_for_function(
-            "() => document.querySelector('#usage-metric').value === 'gen_tps'"
+            "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
         )
-        check(page.eval_on_selector("#usage-legend", "el => el.hidden"),
-              "generation speed hides the cache legend")
+        page.select_option("#usage-metric", "gen_tps")
+        page.wait_for_function("() => document.querySelector('#usage-metric').value === 'gen_tps'")
+        check(
+            page.eval_on_selector("#usage-legend", "el => el.hidden"),
+            "generation speed hides the cache legend",
+        )
         page.select_option("#usage-period", "week")
         page.wait_for_function(
             "() => document.querySelector('#usage-metric').value === 'gen_tps'"
@@ -221,12 +264,26 @@ def main(base: str) -> int:
         # Every period x every metric must render rows without errors.
         # Without cost configuration the two cost metrics are hidden
         # and fall back to tokens, so only check the rest there.
-        metrics = ["tokens", "gen_tps", "prefill_tps", "hit_rate",
-                   "requests", "inference_seconds", "busy_seconds"]
+        metrics = [
+            "tokens",
+            "gen_tps",
+            "prefill_tps",
+            "hit_rate",
+            "requests",
+            "inference_seconds",
+            "busy_seconds",
+        ]
         if not os.environ.get("USAGE_TEST_NO_COSTS"):
             metrics += ["electricity", "api_cost"]
-        for period in ["today", "week", "month", "year", "lifetime",
-                       "since_server_start", "since_model_load"]:
+        for period in [
+            "today",
+            "week",
+            "month",
+            "year",
+            "lifetime",
+            "since_server_start",
+            "since_model_load",
+        ]:
             for metric in metrics:
                 page.select_option("#usage-period", period)
                 page.select_option("#usage-metric", metric)
@@ -244,7 +301,8 @@ def main(base: str) -> int:
             "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
         )
         check(
-            page.eval_on_selector("#usage-chart", "el => el._usageRows.filter(r => r.point).length") >= 2,
+            page.eval_on_selector("#usage-chart", "el => el._usageRows.filter(r => r.point).length")
+            >= 2,
             "year view has multiple week bars with data",
         )
         # Regression: rows can exist while no bar is painted (the first

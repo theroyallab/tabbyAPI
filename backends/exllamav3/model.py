@@ -2729,7 +2729,9 @@ class ExllamaV3Container:
                 if page.kv_position == PAGE_SIZE
             }
             ram = set()
-            tier = getattr(generator, "cpu_page_cache", None) or getattr(pagetable, "cpu_tier", None)
+            tier = getattr(generator, "cpu_page_cache", None) or getattr(
+                pagetable, "cpu_tier", None
+            )
             if tier is not None:
                 ram = set(tier.entries)
             disk = set()
@@ -2822,7 +2824,9 @@ class ExllamaV3Container:
         except Exception as exc:  # noqa: BLE001 - statistics must never break inference
             logger.debug(f"Usage statistics recording failed: {exc}")
 
-    def _record_usage_stats_from_finish(self, finish_chunk, tier_split, recomputed_prefill: int = 0):
+    def _record_usage_stats_from_finish(
+        self, finish_chunk, tier_split, recomputed_prefill: int = 0
+    ):
         outcome = "aborted" if finish_chunk.get("finish_reason") == "abort" else "completed"
         self._record_usage_stats(
             outcome,

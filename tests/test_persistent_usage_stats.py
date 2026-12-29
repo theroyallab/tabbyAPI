@@ -65,7 +65,9 @@ class StoreTests(unittest.TestCase):
 
     def test_failed_and_aborted_are_separate(self):
         self.record(outcome="failed", input_tokens=10, cached_vram=0, cached_ram=0, output_tokens=3)
-        self.record(outcome="aborted", input_tokens=20, cached_vram=10, cached_ram=0, output_tokens=5)
+        self.record(
+            outcome="aborted", input_tokens=20, cached_vram=10, cached_ram=0, output_tokens=5
+        )
         totals = self.store.query("lifetime")
         self.assertEqual(totals["requests"], 0)
         self.assertEqual(totals["failed"], 1)
@@ -107,9 +109,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.query("custom", start=boundary, end=boundary + 3600)["requests"], 1
         )
-        self.assertEqual(
-            len(self.store.series("custom", start=boundary - 3600, end=boundary)), 0
-        )
+        self.assertEqual(len(self.store.series("custom", start=boundary - 3600, end=boundary)), 0)
 
     def test_mixed_historical_and_exact_busy_keeps_both(self):
         # Regression: the busy fallback fired only when the whole range
@@ -179,9 +179,7 @@ class StoreTests(unittest.TestCase):
         totals = self.store.query("since_server_start")
         self.assertEqual(totals["requests"], 3)
         self.assertEqual(totals["input_tokens"], 600)
-        self.assertEqual(
-            self.store.query("since_server_start", "m1")["input_tokens"], 300
-        )
+        self.assertEqual(self.store.query("since_server_start", "m1")["input_tokens"], 300)
         # Series and model breakdown see the same history
         self.assertEqual(
             sum(p["input_tokens"] for p in self.store.series("since_server_start")),
@@ -256,7 +254,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(by_load["m1"]["loads"], 1)
         # Empty period: no activity, no rows
         self.assertEqual(
-            self.store.models_in_period("custom", start=time.time() + 7200, end=time.time() + 10800),
+            self.store.models_in_period(
+                "custom", start=time.time() + 7200, end=time.time() + 10800
+            ),
             [],
         )
 
@@ -287,9 +287,7 @@ class StoreTests(unittest.TestCase):
         self._insert_busy_interval(boundary - 60, boundary + 60)
         self.store._add_busy_segment(boundary - 60, boundary + 60, "m1")
         rows = dict(
-            self.store._conn.execute(
-                "SELECT bucket_start, busy_seconds FROM buckets"
-            ).fetchall()
+            self.store._conn.execute("SELECT bucket_start, busy_seconds FROM buckets").fetchall()
         )
         self.assertAlmostEqual(rows[_hour_bucket(boundary - 60)], 60.0)
         self.assertAlmostEqual(rows[_hour_bucket(boundary + 60)], 60.0)
@@ -336,8 +334,14 @@ class StoreTests(unittest.TestCase):
         time.sleep(0.1)
         for _ in range(3):
             self.store.end_request()
-            self.record(model="m1", input_tokens=1000, cached_vram=600,
-                        cached_ram=200, cached_disk=0, output_tokens=50)
+            self.record(
+                model="m1",
+                input_tokens=1000,
+                cached_vram=600,
+                cached_ram=200,
+                cached_disk=0,
+                output_tokens=50,
+            )
         totals = self.store.query("lifetime")
         self.assertEqual(totals["input_tokens"], 3000)
         self.assertEqual(totals["output_tokens"], 150)
@@ -440,8 +444,7 @@ class TierSplitTests(unittest.TestCase):
                 sequences=[
                     SimpleNamespace(
                         allocated_pages=[
-                            SimpleNamespace(phash=phash, kv_position=kvp)
-                            for phash, kvp in pages
+                            SimpleNamespace(phash=phash, kv_position=kvp) for phash, kvp in pages
                         ]
                     )
                 ],
@@ -521,8 +524,12 @@ class SessionExactTests(unittest.TestCase):
     def test_quarter_and_year_granularity(self):
         self.store.start_server()
         self.store.record_model_load("m1")
-        self.store.record_request("m1", "completed", 100, 50, 0, 0, 10, 0.1, 0.2, when=1736899200.0)  # 2025-01-15 UTC
-        self.store.record_request("m1", "completed", 200, 100, 0, 0, 20, 0.2, 0.4, when=1744886400.0)  # 2025-04-15 UTC
+        self.store.record_request(
+            "m1", "completed", 100, 50, 0, 0, 10, 0.1, 0.2, when=1736899200.0
+        )  # 2025-01-15 UTC
+        self.store.record_request(
+            "m1", "completed", 200, 100, 0, 0, 20, 0.2, 0.4, when=1744886400.0
+        )  # 2025-04-15 UTC
         quarters = self.store.series("lifetime", granularity="quarter")
         self.assertEqual(len(quarters), 2)
         self.assertEqual(sum(p["input_tokens"] for p in quarters), 300)

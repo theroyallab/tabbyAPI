@@ -132,7 +132,7 @@ def _empty_totals() -> dict:
 
 
 def _add_into(target: dict, row) -> None:
-    for key, value in zip(_BUCKET_COLUMNS.split(", "), row):
+    for key, value in zip(_BUCKET_COLUMNS.split(", "), row, strict=False):
         target[key] += value
 
 
@@ -175,19 +175,16 @@ class UsageStatsStore:
                 return True
             try:
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                conn = sqlite3.connect(
-                    str(self.db_path), check_same_thread=False, timeout=10.0
-                )
+                conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript(_SCHEMA)
                 # Migrate buckets created before recomputed_prefill / busy_seconds existed
-                columns = [
-                    row[1] for row in conn.execute("PRAGMA table_info(buckets)").fetchall()
-                ]
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(buckets)").fetchall()]
                 if "recomputed_prefill" not in columns:
                     conn.execute(
-                        "ALTER TABLE buckets ADD COLUMN recomputed_prefill INTEGER NOT NULL DEFAULT 0"
+                        "ALTER TABLE buckets ADD COLUMN recomputed_prefill "
+                        "INTEGER NOT NULL DEFAULT 0"
                     )
                 if "busy_seconds" not in columns:
                     conn.execute(
@@ -273,8 +270,7 @@ class UsageStatsStore:
 
     def _open_busy_interval(self, now: float) -> None:
         cursor = self._conn.execute(
-            "INSERT INTO busy_intervals (model, started_at, checkpointed_until) "
-            "VALUES (?, ?, ?)",
+            "INSERT INTO busy_intervals (model, started_at, checkpointed_until) VALUES (?, ?, ?)",
             (self._current_model, now, now),
         )
         self._busy_interval_id = cursor.lastrowid
@@ -448,8 +444,7 @@ class UsageStatsStore:
             if self._active_requests > 0:
                 self._open_busy_interval(time.time())
             row = self._conn.execute(
-                "SELECT id FROM model_sessions WHERE ended_at IS NULL "
-                "ORDER BY id DESC LIMIT 1"
+                "SELECT id FROM model_sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
             ).fetchone()
             if row:
                 self._conn.execute(
@@ -514,7 +509,8 @@ class UsageStatsStore:
                     "INSERT INTO session_records (server_session_id, model_session_id, "
                     "model, finished_at, outcome, input_tokens, cached_vram, cached_ram, "
                     "cached_disk, uncached, output_tokens, recomputed_prefill, "
-                    "prefill_seconds, gen_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "prefill_seconds, gen_seconds) VALUES "
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._server_session_id,
                         self._model_session_id,
@@ -570,14 +566,20 @@ class UsageStatsStore:
             )
             return start.timestamp(), now
         if period == "month":
-            return local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp(), now
+            return local_now.replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            ).timestamp(), now
         if period == "year":
-            return local_now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0).timestamp(), now
+            return local_now.replace(
+                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            ).timestamp(), now
         if period == "lifetime":
             return 0.0, now
         return 0.0, now
 
-    def _sum_session_records(self, session_kind: str, model: Optional[str]) -> tuple[dict, float, float]:
+    def _sum_session_records(
+        self, session_kind: str, model: Optional[str]
+    ) -> tuple[dict, float, float]:
         """Exact totals for the current server or model session.
 
         Uses per-request records with exact timestamps, so requests from
@@ -621,8 +623,7 @@ class UsageStatsStore:
                     ).fetchone()
                 else:
                     row = self._conn.execute(
-                        "SELECT id, started_at FROM model_sessions "
-                        "ORDER BY id DESC LIMIT 1"
+                        "SELECT id, started_at FROM model_sessions ORDER BY id DESC LIMIT 1"
                     ).fetchone()
                 if not row:
                     return totals, 0.0, time.time()
@@ -697,13 +698,17 @@ class UsageStatsStore:
 
     @staticmethod
     def _finalize_totals(totals: dict) -> dict:
-        totals["cached_total"] = totals["cached_vram"] + totals["cached_ram"] + totals["cached_disk"]
+        totals["cached_total"] = (
+            totals["cached_vram"] + totals["cached_ram"] + totals["cached_disk"]
+        )
         totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"]
         totals["hit_rate"] = (
             totals["cached_total"] / totals["input_tokens"] if totals["input_tokens"] else None
         )
         totals["prefill_tps"] = (
-            totals["uncached"] / totals["prefill_seconds"] if totals["prefill_seconds"] > 0 else None
+            totals["uncached"] / totals["prefill_seconds"]
+            if totals["prefill_seconds"] > 0
+            else None
         )
         totals["gen_tps"] = (
             totals["output_tokens"] / totals["gen_seconds"] if totals["gen_seconds"] > 0 else None
@@ -788,7 +793,9 @@ class UsageStatsStore:
             result = []
             for key in sorted(points):
                 point = points[key]
-                point["cached_total"] = point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
+                point["cached_total"] = (
+                    point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
+                )
                 point["total_tokens"] = point["input_tokens"] + point["output_tokens"]
                 # Busy time from the persistent busy intervals, clipped
                 # to this interval, so chart costs match the totals.
@@ -805,14 +812,17 @@ class UsageStatsStore:
         else:
             lo, hi = self.period_bounds(period)
         if granularity is None:
-            granularity = {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(period, "day")
+            granularity = {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(
+                period, "day"
+            )
         if not self._require():
             return []
         with self._lock:
             if model:
                 rows = self._conn.execute(
                     f"SELECT bucket_start, {_BUCKET_COLUMNS} FROM buckets "
-                    "WHERE bucket_start >= ? AND bucket_start < ? AND model = ? ORDER BY bucket_start",
+                    "WHERE bucket_start >= ? AND bucket_start < ? AND model = ? "
+                    "ORDER BY bucket_start",
                     (_hour_bucket(lo), hi, model),
                 ).fetchall()
             else:
@@ -829,7 +839,9 @@ class UsageStatsStore:
         result = []
         for key in sorted(points):
             point = points[key]
-            point["cached_total"] = point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
+            point["cached_total"] = (
+                point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
+            )
             point["total_tokens"] = point["input_tokens"] + point["output_tokens"]
             result.append(point)
         return result
@@ -878,8 +890,7 @@ class UsageStatsStore:
                     (name, hi, lo),
                 ).fetchall()
             loaded = sum(
-                max(0.0, min(ended or now, hi) - max(started, lo))
-                for started, ended in sessions
+                max(0.0, min(ended or now, hi) - max(started, lo)) for started, ended in sessions
             )
             out.append(
                 {
@@ -915,8 +926,7 @@ class UsageStatsStore:
             return 0.0, now
         with self._lock:
             row = self._conn.execute(
-                "SELECT started_at FROM model_sessions WHERE model = ? "
-                "ORDER BY id DESC LIMIT 1",
+                "SELECT started_at FROM model_sessions WHERE model = ? ORDER BY id DESC LIMIT 1",
                 (model,),
             ).fetchone()
         return (float(row[0]) if row else 0.0), now
@@ -930,7 +940,6 @@ class UsageStatsStore:
                 "SELECT model FROM model_sessions ORDER BY id DESC LIMIT 1"
             ).fetchone()
             return row[0] if row else None
-
 
     def models_for_period(
         self,
@@ -956,7 +965,8 @@ class UsageStatsStore:
             return [
                 r[0]
                 for r in self._conn.execute(
-                    "SELECT DISTINCT model FROM buckets WHERE bucket_start >= ? AND bucket_start < ?",
+                    "SELECT DISTINCT model FROM buckets "
+                    "WHERE bucket_start >= ? AND bucket_start < ?",
                     (_hour_bucket(lo), hi),
                 ).fetchall()
             ]
@@ -1067,7 +1077,9 @@ def estimate_costs(totals: dict, settings, model: Optional[str] = None) -> dict:
     else:
         kwh = None
         electricity = None
-    cached_total = totals.get("cached_vram", 0) + totals.get("cached_ram", 0) + totals.get("cached_disk", 0)
+    cached_total = (
+        totals.get("cached_vram", 0) + totals.get("cached_ram", 0) + totals.get("cached_disk", 0)
+    )
     prices = _api_prices(settings, model)
     if prices is not None:
         p_input, p_cached, p_output = prices
