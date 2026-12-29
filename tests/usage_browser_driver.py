@@ -56,6 +56,11 @@ def main(base: str) -> int:
         page.wait_for_selector(".usage-stat")
         stats = page.eval_on_selector_all(".usage-stat-value", "els => els.map(e => e.textContent)")
         check(any(s not in ("0", "–") for s in stats), f"totals rendered: {stats}")
+        # The test server configures all cost parameters, so both
+        # estimates must be shown; without configuration they are hidden
+        note = page.inner_text("#usage-note")
+        check("electricity" in note and "API cost" in note,
+              f"configured cost estimates are shown: {note!r}")
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
         )

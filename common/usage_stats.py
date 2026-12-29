@@ -758,20 +758,38 @@ def _series_key(epoch: int, granularity: str) -> int:
     return int(time.mktime(fields))
 
 
-def _api_prices(settings, model: Optional[str]) -> tuple[float, float, float]:
-    """(input, cached, output) prices per million for a model, if configured."""
+def _complete_price_set(values) -> Optional[tuple[float, float, float]]:
+    """Return the (input, cached, output) triple only if all three are set."""
+    if all(v is not None for v in values):
+        return tuple(float(v) for v in values)
+    return None
+
+
+def _api_prices(settings, model: Optional[str]) -> Optional[tuple[float, float, float]]:
+    """Complete (input, cached, output) prices per million for a model.
+
+    A per-model override wins when it is complete; otherwise the global
+    prices apply when they are complete. Partial price sets yield None,
+    so no misleading partial estimate is produced.
+    """
     overrides = getattr(settings, "api_prices", None) or {}
     entry = overrides.get(model) if model else None
     if entry is not None:
-        return (
-            getattr(entry, "input_per_million", None) or 0.0,
-            getattr(entry, "cached_per_million", None) or 0.0,
-            getattr(entry, "output_per_million", None) or 0.0,
+        complete = _complete_price_set(
+            (
+                getattr(entry, "input_per_million", None),
+                getattr(entry, "cached_per_million", None),
+                getattr(entry, "output_per_million", None),
+            )
         )
-    return (
-        getattr(settings, "api_price_input_per_million", None) or 0.0,
-        getattr(settings, "api_price_cached_per_million", None) or 0.0,
-        getattr(settings, "api_price_output_per_million", None) or 0.0,
+        if complete is not None:
+            return complete
+    return _complete_price_set(
+        (
+            getattr(settings, "api_price_input_per_million", None),
+            getattr(settings, "api_price_cached_per_million", None),
+            getattr(settings, "api_price_output_per_million", None),
+        )
     )
 
 
@@ -779,20 +797,30 @@ def estimate_costs(totals: dict, settings, model: Optional[str] = None) -> dict:
     """Estimated electricity and hypothetical API costs. Estimates only.
 
     Electricity uses the recorded busy inference time (prefill + generation)
-    at the configured average draw. API cost prices uncached input, cached
-    input and output separately, per million tokens, using the per-model
-    override when one is configured for ``model``.
+    at the configured average draw; it is None unless both power_watts and
+    electricity_price_per_kwh are configured. API cost prices uncached
+    input, cached input and output separately, per million tokens, using
+    the per-model override when one is configured for ``model``; it is
+    None unless a complete price set applies.
     """
     busy_seconds = totals.get("prefill_seconds", 0.0) + totals.get("gen_seconds", 0.0)
-    kwh = busy_seconds / 3600.0 * (settings.power_watts or 0.0) / 1000.0
-    electricity = kwh * (settings.electricity_price_per_kwh or 0.0)
+    if settings.power_watts is not None and settings.electricity_price_per_kwh is not None:
+        kwh = busy_seconds / 3600.0 * settings.power_watts / 1000.0
+        electricity = kwh * settings.electricity_price_per_kwh
+    else:
+        kwh = None
+        electricity = None
     cached_total = totals.get("cached_vram", 0) + totals.get("cached_ram", 0) + totals.get("cached_disk", 0)
-    p_input, p_cached, p_output = _api_prices(settings, model)
-    api = (
-        totals.get("uncached", 0) * p_input
-        + cached_total * p_cached
-        + totals.get("output_tokens", 0) * p_output
-    ) / 1_000_000.0
+    prices = _api_prices(settings, model)
+    if prices is not None:
+        p_input, p_cached, p_output = prices
+        api = (
+            totals.get("uncached", 0) * p_input
+            + cached_total * p_cached
+            + totals.get("output_tokens", 0) * p_output
+        ) / 1_000_000.0
+    else:
+        api = None
     return {
         "electricity_cost": electricity,
         "electricity_kwh": kwh,

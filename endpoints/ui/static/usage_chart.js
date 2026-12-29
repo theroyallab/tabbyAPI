@@ -154,15 +154,20 @@ export function intervalCosts(p, settings) {
   if (!settings) return null;
   const cached = (p.cached_vram || 0) + (p.cached_ram || 0) + (p.cached_disk || 0);
   const busy = (p.prefill_seconds || 0) + (p.gen_seconds || 0);
-  const kwh = (busy / 3600) * (settings.power_watts || 0) / 1000;
-  const electricity = kwh * (settings.electricity_price_per_kwh || 0);
-  const api = (
-    (p.uncached || 0) * (settings.api_price_input_per_million || 0)
-    + cached * (settings.api_price_cached_per_million || 0)
-    + (p.output_tokens || 0) * (settings.api_price_output_per_million || 0)
-  ) / 1_000_000;
-  if (!settings.power_watts && !settings.electricity_price_per_kwh
-    && !settings.api_price_input_per_million && !settings.api_price_cached_per_million
-    && !settings.api_price_output_per_million) return null;
+  const hasElectricity = settings.power_watts != null
+    && settings.electricity_price_per_kwh != null;
+  const kwh = hasElectricity ? (busy / 3600) * settings.power_watts / 1000 : null;
+  const electricity = hasElectricity ? kwh * settings.electricity_price_per_kwh : null;
+  const hasApi = settings.api_price_input_per_million != null
+    && settings.api_price_cached_per_million != null
+    && settings.api_price_output_per_million != null;
+  const api = hasApi
+    ? (
+      (p.uncached || 0) * settings.api_price_input_per_million
+      + cached * settings.api_price_cached_per_million
+      + (p.output_tokens || 0) * settings.api_price_output_per_million
+    ) / 1_000_000
+    : null;
+  if (!hasElectricity && !hasApi) return null;
   return { electricity, kwh, api };
 }

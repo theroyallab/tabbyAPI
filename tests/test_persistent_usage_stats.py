@@ -221,10 +221,38 @@ class StoreTests(unittest.TestCase):
         self.assertAlmostEqual(costs["electricity_cost"], 0.105)
         self.assertAlmostEqual(costs["api_cost"], 3.0 + 0.3 + 1.5)
 
-    def test_estimate_costs_without_settings_is_zero(self):
+    def test_estimate_costs_without_settings_is_none(self):
         costs = estimate_costs({"prefill_seconds": 10.0, "gen_seconds": 10.0}, StatisticsConfig())
-        self.assertEqual(costs["electricity_cost"], 0.0)
-        self.assertEqual(costs["api_cost"], 0.0)
+        self.assertIsNone(costs["electricity_cost"])
+        self.assertIsNone(costs["electricity_kwh"])
+        self.assertIsNone(costs["api_cost"])
+
+    def test_estimate_costs_partial_settings_are_none(self):
+        # Only one of the electricity pair configured: no estimate
+        cfg = StatisticsConfig(power_watts=300)
+        costs = estimate_costs({"prefill_seconds": 3600.0}, cfg)
+        self.assertIsNone(costs["electricity_cost"])
+        # Only one API price configured: no partial estimate
+        cfg = StatisticsConfig(api_price_input_per_million=3.0)
+        costs = estimate_costs({"uncached": 1_000_000}, cfg)
+        self.assertIsNone(costs["api_cost"])
+
+    def test_estimate_costs_per_model_override(self):
+        from common.config_models import ApiPriceConfig
+
+        cfg = StatisticsConfig(
+            api_price_input_per_million=3.0,
+            api_price_cached_per_million=0.3,
+            api_price_output_per_million=15.0,
+            api_prices={
+                "special": ApiPriceConfig(
+                    input_per_million=1.0, cached_per_million=0.1, output_per_million=5.0
+                )
+            },
+        )
+        totals = {"uncached": 1_000_000, "cached_vram": 1_000_000, "output_tokens": 1_000_000}
+        self.assertAlmostEqual(estimate_costs(totals, cfg, "special")["api_cost"], 6.1)
+        self.assertAlmostEqual(estimate_costs(totals, cfg, "other")["api_cost"], 18.3)
 
 
 class TierSplitTests(unittest.TestCase):

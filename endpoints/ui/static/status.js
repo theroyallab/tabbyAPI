@@ -1624,6 +1624,21 @@ function renderUsage() {
     costs.push(`Hypothetical API cost: ${t.api_cost.toFixed(2)} at the configured prices`);
   }
   note.textContent = costs.length ? costs.join(" · ") + " — estimates only." : "";
+  // Hide cost metric options until the matching prices are configured
+  const cs = usageCostSettings(data);
+  const electricityConfigured = cs.power_watts != null && cs.electricity_price_per_kwh != null;
+  const apiConfigured = cs.api_price_input_per_million != null
+    && cs.api_price_cached_per_million != null && cs.api_price_output_per_million != null;
+  const metricSelect = $("usage-metric");
+  for (const option of metricSelect.options) {
+    if (option.value === "electricity") option.hidden = !electricityConfigured;
+    if (option.value === "api_cost") option.hidden = !apiConfigured;
+  }
+  if ((metricSelect.value === "electricity" && !electricityConfigured)
+    || (metricSelect.value === "api_cost" && !apiConfigured)) {
+    metricSelect.value = "tokens";
+    if (state.usageView) state.usageView.metric = "tokens";
+  }
   renderUsageChart(data);
   const modelRows = (data.models || []).map((m) =>
     el("div", { class: "usage-model-row" },
@@ -1911,8 +1926,10 @@ function usageShowTooltip(canvas, row, event) {
     ["Prefill", d.prefillTps === null ? "–" : `${fmtRate(d.prefillTps)} T/s`],
     ["Generation", d.genTps === null ? "–" : `${fmtRate(d.genTps)} T/s`],
   ];
-  if (costs) {
+  if (costs?.electricity != null) {
     rows.push(["Electricity (est.)", `${costs.electricity.toFixed(2)} (${costs.kwh.toFixed(3)} kWh)`]);
+  }
+  if (costs?.api != null) {
     rows.push(["API cost (est.)", costs.api.toFixed(2)]);
   }
   tip.replaceChildren(
