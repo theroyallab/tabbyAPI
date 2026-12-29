@@ -90,6 +90,22 @@ def _hour_bucket(epoch: float) -> int:
     return int(epoch // 3600) * 3600
 
 
+def _interval_union(intervals: list[tuple[float, float]]) -> float:
+    """Total length of the union of (start, end) intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for start, end in ordered[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return total + (cur_end - cur_start)
+
+
 def _empty_totals() -> dict:
     return {
         "requests": 0,
@@ -402,7 +418,7 @@ class UsageStatsStore:
                 session_id, started = row
                 if model:
                     rows = self._conn.execute(
-                        "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                        "SELECT finished_at, input_tokens, cached_vram, cached_ram, cached_disk, "
                         "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
                         "gen_seconds, outcome FROM session_records "
                         "WHERE server_session_id = ? AND finished_at >= ? AND model = ?",
@@ -410,7 +426,7 @@ class UsageStatsStore:
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
-                        "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                        "SELECT finished_at, input_tokens, cached_vram, cached_ram, cached_disk, "
                         "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
                         "gen_seconds, outcome FROM session_records "
                         "WHERE server_session_id = ? AND finished_at >= ?",
@@ -432,28 +448,35 @@ class UsageStatsStore:
                     return totals, 0.0, time.time()
                 session_id, started = row
                 rows = self._conn.execute(
-                    "SELECT input_tokens, cached_vram, cached_ram, cached_disk, "
+                    "SELECT finished_at, input_tokens, cached_vram, cached_ram, cached_disk, "
                     "uncached, output_tokens, recomputed_prefill, prefill_seconds, "
                     "gen_seconds, outcome FROM session_records "
                     "WHERE model_session_id = ? AND finished_at >= ?",
                     (session_id, started),
                 ).fetchall()
+            intervals = []
             for row in rows:
-                totals["input_tokens"] += row[0]
-                totals["cached_vram"] += row[1]
-                totals["cached_ram"] += row[2]
-                totals["cached_disk"] += row[3]
-                totals["uncached"] += row[4]
-                totals["output_tokens"] += row[5]
-                totals["recomputed_prefill"] += row[6]
-                totals["prefill_seconds"] += row[7]
-                totals["gen_seconds"] += row[8]
-                if row[9] == "completed":
+                totals["input_tokens"] += row[1]
+                totals["cached_vram"] += row[2]
+                totals["cached_ram"] += row[3]
+                totals["cached_disk"] += row[4]
+                totals["uncached"] += row[5]
+                totals["output_tokens"] += row[6]
+                totals["recomputed_prefill"] += row[7]
+                totals["prefill_seconds"] += row[8]
+                totals["gen_seconds"] += row[9]
+                if row[10] == "completed":
                     totals["requests"] += 1
-                elif row[9] == "failed":
+                elif row[10] == "failed":
                     totals["failed"] += 1
-                elif row[9] == "aborted":
+                elif row[10] == "aborted":
                     totals["aborted"] += 1
+                duration = row[8] + row[9]
+                if duration > 0:
+                    intervals.append((row[0] - duration, row[0]))
+            # Machine busy time is the union of request intervals, so
+            # parallel requests are not double-counted
+            totals["busy_seconds"] = _interval_union(intervals)
         return totals, started, time.time()
 
     def query(
@@ -803,7 +826,12 @@ def estimate_costs(totals: dict, settings, model: Optional[str] = None) -> dict:
     the per-model override when one is configured for ``model``; it is
     None unless a complete price set applies.
     """
-    busy_seconds = totals.get("prefill_seconds", 0.0) + totals.get("gen_seconds", 0.0)
+    # Session queries supply the de-duplicated union of request
+    # intervals; bucket queries only know the per-request sum
+    busy_seconds = totals.get(
+        "busy_seconds",
+        totals.get("prefill_seconds", 0.0) + totals.get("gen_seconds", 0.0),
+    )
     if settings.power_watts is not None and settings.electricity_price_per_kwh is not None:
         kwh = busy_seconds / 3600.0 * settings.power_watts / 1000.0
         electricity = kwh * settings.electricity_price_per_kwh

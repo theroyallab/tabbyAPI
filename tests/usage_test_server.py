@@ -4,6 +4,7 @@ Serves the core router + UI with a seeded usage-stats store on a free
 port; prints the base URL on stdout. No model is loaded.
 """
 
+import os
 import socket
 import sys
 import tempfile
@@ -47,11 +48,15 @@ def main() -> None:
     store.record_request("test-model", "aborted", 300, 100, 0, 0, 5, 0.1, 0.2, when=now)
     us.usage_stats = store
     core_router.usage_stats = store
-    core_router.config.statistics = StatisticsConfig(
-        enabled=True, power_watts=300, electricity_price_per_kwh=0.35,
-        api_price_input_per_million=3.0, api_price_cached_per_million=0.3,
-        api_price_output_per_million=15.0,
-    )
+    if os.environ.get("USAGE_TEST_NO_COSTS"):
+        # Regression mode: statistics enabled, no cost parameters at all
+        core_router.config.statistics = StatisticsConfig(enabled=True)
+    else:
+        core_router.config.statistics = StatisticsConfig(
+            enabled=True, power_watts=300, electricity_price_per_kwh=0.35,
+            api_price_input_per_million=3.0, api_price_cached_per_million=0.3,
+            api_price_output_per_million=15.0,
+        )
     app = FastAPI()
     app.include_router(core_router.router)
     app.dependency_overrides[check_api_key] = lambda: None

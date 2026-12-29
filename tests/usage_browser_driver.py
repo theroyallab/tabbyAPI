@@ -5,6 +5,7 @@ Run with the system Python that has Playwright installed:
 Exits 0 on success, 1 on the first failed assertion.
 """
 
+import os
 import sys
 
 from playwright.sync_api import sync_playwright
@@ -58,11 +59,14 @@ def main(base: str) -> int:
         page.wait_for_selector(".usage-stat")
         stats = page.eval_on_selector_all(".usage-stat-value", "els => els.map(e => e.textContent)")
         check(any(s not in ("0", "–") for s in stats), f"totals rendered: {stats}")
-        # The test server configures all cost parameters, so both
-        # estimates must be shown; without configuration they are hidden
+        # With cost parameters configured both estimates must be shown;
+        # without any configuration the cost note stays hidden
         note = page.inner_text("#usage-note")
-        check("electricity" in note and "API cost" in note,
-              f"configured cost estimates are shown: {note!r}")
+        if os.environ.get("USAGE_TEST_NO_COSTS"):
+            check(note == "", f"no cost estimates without configuration: {note!r}")
+        else:
+            check("electricity" in note and "API cost" in note,
+                  f"configured cost estimates are shown: {note!r}")
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
         )

@@ -445,14 +445,20 @@ async def usage_statistics(
     if model:
         costs = estimate_costs(totals, stats_cfg, model)
     else:
-        # Price each model's share with its own override, then sum
+        # Price each model's share with its own override, then sum.
+        # Models without a configured price set contribute None and
+        # are skipped; if none is configured the total stays None.
         api_total = 0.0
+        api_configured = False
         for name in usage_stats.models_for_period(period, start, end):
-            api_total += estimate_costs(
+            cost = estimate_costs(
                 usage_stats.query(period, name, start, end), stats_cfg, name
             )["api_cost"]
+            if cost is not None:
+                api_total += cost
+                api_configured = True
         costs = estimate_costs(totals, stats_cfg)
-        costs["api_cost"] = api_total
+        costs["api_cost"] = api_total if api_configured else None
     totals.update(costs)
     totals["enabled"] = usage_stats.enabled
     totals["period"] = period
