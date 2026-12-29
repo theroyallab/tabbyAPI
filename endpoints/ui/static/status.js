@@ -1546,7 +1546,6 @@ function setUsageExpanded(expanded) {
   save("usage-expanded", expanded);
   $("usage-body").hidden = !expanded;
   $("usage-toggle").setAttribute("aria-expanded", String(expanded));
-  $("usage-chevron").textContent = expanded ? "▾" : "▸";
   if (expanded) {
     state.usageFetchedAt = 0;
     fetchUsage(true);
@@ -1959,7 +1958,6 @@ function bindUsageControls() {
   $("usage-toggle").addEventListener("click", () => setUsageExpanded(!state.usageExpanded));
   $("usage-body").hidden = !state.usageExpanded;
   $("usage-toggle").setAttribute("aria-expanded", String(state.usageExpanded));
-  $("usage-chevron").textContent = state.usageExpanded ? "▾" : "▸";
   $("usage-period").addEventListener("change", (e) => {
     state.usagePeriod = e.target.value;
     state.usageCustom = null;

@@ -603,8 +603,24 @@ button.bar-button:hover { border-color: var(--accent); }
 }
 
 .usage-chevron {
+  width: 20px;
+  height: 20px;
   margin-left: auto;
+  margin-right: 4px;
   flex: none;
+  align-self: center;
+  color: var(--fg-muted);
+  transition: transform 0.2s ease;
+}
+
+.usage-toggle[aria-expanded="true"] .usage-chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usage-chevron {
+    transition: none;
+  }
 }
 
 #usage-body {

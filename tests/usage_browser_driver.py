@@ -38,11 +38,21 @@ def main(base: str) -> int:
             "usage card is the first element of the live pane",
         )
         check(page.eval_on_selector("#usage-body", "el => el.hidden"), "collapsed by default")
+        check(
+            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "false"
+            and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") == "none",
+            "collapsed: chevron points down (no rotation)",
+        )
         page.wait_for_function(
             "() => document.querySelector('#usage-today').textContent.includes('today')"
         )
         page.click("#usage-toggle")
         page.wait_for_function("() => !document.querySelector('#usage-body').hidden")
+        check(
+            page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true"
+            and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") != "none",
+            "expanded: chevron rotated 180deg (points up)",
+        )
         page.wait_for_selector(".usage-stat")
         stats = page.eval_on_selector_all(".usage-stat-value", "els => els.map(e => e.textContent)")
         check(any(s not in ("0", "–") for s in stats), f"totals rendered: {stats}")
@@ -86,6 +96,11 @@ def main(base: str) -> int:
             page.wait_for_selector("#usage-toggle")
             if page.eval_on_selector("#usage-body", "el => el.hidden"):
                 page.click("#usage-toggle")
+            check(
+                page.eval_on_selector("#usage-toggle", "el => el.getAttribute('aria-expanded')") == "true"
+                and page.eval_on_selector("#usage-chevron", "el => getComputedStyle(el).transform") != "none",
+                f"{period}: expanded state and chevron rotation survive reload",
+            )
             page.select_option("#usage-period", period)
             page.wait_for_function(
                 "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
