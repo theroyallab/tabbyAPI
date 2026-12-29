@@ -28,14 +28,23 @@ def main() -> None:
     store.start_server()
     store.record_model_load("test-model")
     now = time.time()
-    for i, (inp, vram, ram, out) in enumerate(
-        [(1000, 700, 200, 50), (2000, 1200, 300, 120), (500, 100, 50, 30)]
-    ):
+    # Records spread over every period the dashboard offers: this hour,
+    # yesterday, last week, this month, 40 days ago and last year.
+    # The two newest are recorded at the current time so the exact
+    # since-server-start / since-model-load session views see them.
+    seeds = [
+        (1000, 700, 200, 50, now),
+        (2000, 1200, 300, 120, now),
+        (1500, 900, 100, 80, now - 8 * 86400),
+        (800, 400, 100, 40, now - 40 * 86400),
+        (1200, 600, 0, 60, now - 400 * 86400),
+    ]
+    for i, (inp, vram, ram, out, when) in enumerate(seeds):
         store.record_request(
             "test-model", "completed", inp, vram, ram, 0, out, 0.5, 1.0,
-            recomputed_prefill=10 * i, when=now - 3600 * (3 - i),
+            recomputed_prefill=10 * i, when=when,
         )
-    store.record_request("test-model", "aborted", 300, 100, 0, 0, 5, 0.1, 0.2)
+    store.record_request("test-model", "aborted", 300, 100, 0, 0, 5, 0.1, 0.2, when=now)
     us.usage_stats = store
     core_router.usage_stats = store
     core_router.config.statistics = StatisticsConfig(

@@ -1501,7 +1501,17 @@ function usageBaseView() {
       back: [],
     };
   }
-  return { kind: "period", period: state.usagePeriod, granularity: null, metric: "tokens", hidden: new Set(), back: [] };
+  // Ask for an explicit granularity so the client and the server always
+  // agree, even on server versions that pick their own default
+  const periodGranularity = {
+    today: "hour",
+    week: "day",
+    month: "day",
+    year: "week",
+    since_server_start: "hour",
+    since_model_load: "hour",
+  }[state.usagePeriod];
+  return { kind: "period", period: state.usagePeriod, granularity: periodGranularity ?? null, metric: "tokens", hidden: new Set(), back: [] };
 }
 
 async function fetchUsage(force = false) {
@@ -1684,7 +1694,7 @@ function renderUsageChart(data) {
     fetchUsage(true);
     return;
   }
-  const granularity = data.granularity || view.granularity || "day";
+  const granularity = view.granularity || data.granularity || "day";
   const metric = view.metric || "tokens";
   const settings = usageCostSettings(data);
   const byStart = new Map((data.series || []).map((p) => [p.bucket_start, p]));

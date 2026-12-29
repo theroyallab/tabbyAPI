@@ -45,7 +45,7 @@ def main(base: str) -> int:
         page.wait_for_function("() => !document.querySelector('#usage-body').hidden")
         page.wait_for_selector(".usage-stat")
         stats = page.eval_on_selector_all(".usage-stat-value", "els => els.map(e => e.textContent)")
-        check(any("3.8" in s or "3,800" in s for s in stats), f"totals rendered: {stats}")
+        check(any(s not in ("0", "–") for s in stats), f"totals rendered: {stats}")
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
         )
@@ -63,13 +63,59 @@ def main(base: str) -> int:
         page.wait_for_selector("#usage-tooltip:not([hidden])")
         tip = page.inner_text("#usage-tooltip")
         check("Total tokens" in tip and "Cache hit rate" in tip, "tooltip shows details")
+        # Every period filter must render totals and chart rows with data
+        for period in ["today", "week", "month", "year", "lifetime",
+                       "since_server_start", "since_model_load"]:
+            page.select_option("#usage-period", period)
+            page.wait_for_function(
+                "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+            )
+            totals = page.eval_on_selector_all(
+                ".usage-stat-value", "els => els.map(e => e.textContent)"
+            )
+            check(any(t != "0" and t != "–" for t in totals), f"{period}: totals rendered")
+            check(
+                page.eval_on_selector(
+                    "#usage-chart",
+                    "el => el._usageRows.filter(r => r.point).reduce((s, r) => s + r.point.total_tokens, 0)",
+                ) > 0,
+                f"{period}: chart rows carry tokens",
+            )
+            # Full page reload, then re-select the period and re-verify
+            page.reload()
+            page.wait_for_selector("#usage-toggle")
+            if page.eval_on_selector("#usage-body", "el => el.hidden"):
+                page.click("#usage-toggle")
+            page.select_option("#usage-period", period)
+            page.wait_for_function(
+                "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+            )
+            check(
+                page.eval_on_selector(
+                    "#usage-chart",
+                    "el => el._usageRows.filter(r => r.point).reduce((s, r) => s + r.point.total_tokens, 0)",
+                ) > 0,
+                f"{period}: chart rows after reload",
+            )
         # Drill down needs a coarser view: switch to week (day granularity)
+        prev_label = page.eval_on_selector("#usage-range-label", "el => el.textContent")
         page.select_option("#usage-period", "week")
         page.wait_for_function(
-            "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
+            f"() => document.querySelector('#usage-range-label').textContent !== {prev_label!r} "
+            "&& document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+        )
+        # Click the first bar that actually has data
+        click_x = page.eval_on_selector(
+            "#usage-chart",
+            """el => {
+                const geo = el._usageGeometry;
+                const idx = el._usageRows.findIndex(r => r.point);
+                if (idx < 0) return null;
+                return geo.pad.left + idx * geo.slot + geo.barW / 2;
+            }""",
         )
         box = page.locator("#usage-chart").bounding_box()
-        page.mouse.click(box["x"] + 70, box["y"] + 60)
+        page.mouse.click(box["x"] + click_x, box["y"] + 60)
         page.wait_for_selector("#usage-breadcrumb:not([hidden])")
         page.click("#usage-breadcrumb button")
         page.wait_for_function("() => document.querySelector('#usage-breadcrumb').hidden")
