@@ -80,6 +80,8 @@ const state = {
   usagePeriod: "lifetime",
   usageModel: "",
   usageCustom: null,
+  usageLastCustom: null,
+  usageLastPeriod: "lifetime",
   // Chart view: {kind: "period"|"custom"|"drill", period, start, end,
   // granularity, metric, hidden: Set of token series, back: []}
   usageView: null,
@@ -1252,7 +1254,7 @@ async function poll() {
       if (state.inspect && data.job_text === false) closeInspector();
       renderLive();
       if (state.usageExpanded) fetchUsage();
-      else fetchUsageCollapsed();
+      fetchUsageCollapsed();
       if (state.inspect) await pollInspect();
     } catch (e) {
       setPollState(false, e.message);
@@ -1557,7 +1559,7 @@ function setUsageExpanded(expanded) {
 
 async function fetchUsageCollapsed() {
   const now = performance.now();
-  if (now - state.usageTodayFetchedAt < 30000 || state.usageExpanded) return;
+  if (now - state.usageTodayFetchedAt < 30000) return;
   state.usageTodayFetchedAt = now;
   if (!state.permission) return;
   try {
@@ -1623,21 +1625,25 @@ function renderUsage() {
   }
   note.textContent = costs.length ? costs.join(" · ") + " — estimates only." : "";
   renderUsageChart(data);
+  const modelRows = (data.models || []).map((m) =>
+    el("div", { class: "usage-model-row" },
+      el("span", { class: "usage-model-name" }, m.model),
+      el("span", {}, `${m.loads.toLocaleString()} loads`),
+      el("span", {}, `loaded ${fmtDuration(m.loaded_seconds)}`),
+      el("span", {}, `inference ${fmtDuration(m.inference_seconds)}`),
+      el("span", {}, `${fmtCount(m.input_tokens)} in / ${fmtCount(m.output_tokens)} out`),
+      el("span", {}, m.prefill_tps === null ? "–" : `${fmtRate(m.prefill_tps)} T/s prefill`),
+      el("span", {}, m.gen_tps === null ? "–" : `${fmtRate(m.gen_tps)} T/s gen`),
+    ));
   modelsBox.replaceChildren(
-    ...(data.models || []).map((m) =>
-      el("div", { class: "usage-model-row" },
-        el("span", { class: "usage-model-name" }, m.model),
-        el("span", {}, `${m.loads.toLocaleString()} loads`),
-        el("span", {}, `loaded ${fmtDuration(m.loaded_seconds)}`),
-        el("span", {}, `inference ${fmtDuration(m.inference_seconds)}`),
-        el("span", {}, `${fmtCount(m.input_tokens)} in / ${fmtCount(m.output_tokens)} out`),
-        el("span", {}, m.prefill_tps === null ? "–" : `${fmtRate(m.prefill_tps)} T/s prefill`),
-        el("span", {}, m.gen_tps === null ? "–" : `${fmtRate(m.gen_tps)} T/s gen`),
-      )),
+    ...(modelRows.length ? modelRows : [
+      el("span", { class: "muted" }, "No model activity in the selected period."),
+    ]),
   );
   // Keep the model filter in sync with what the server knows about
   const select = $("usage-model");
   const wanted = new Set(["", ...(data.models || []).map((m) => m.model)]);
+  if (state.usageModel) wanted.add(state.usageModel);
   if (select.options.length !== wanted.size || [...select.options].some((o) => !wanted.has(o.value))) {
     select.replaceChildren(
       el("option", { value: "" }, "All models"),
@@ -1954,29 +1960,55 @@ function usageCanvasClick(event) {
   if (row && row.point) usageDrill(row);
 }
 
+function usageShowCustomError(message) {
+  const error = $("usage-custom-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+function usageApplyCustom() {
+  const start = $("usage-start").value;
+  const end = $("usage-end").value;
+  if (!start || !end || new Date(end) <= new Date(start)) {
+    usageShowCustomError("Pick a start date before the end date for a custom range.");
+    return false;
+  }
+  state.usageCustom = { start, end };
+  state.usageLastCustom = { start, end };
+  state.usagePeriod = "custom";
+  $("usage-period").value = "custom";
+  usageShowCustomError("");
+  usageResetView();
+  return true;
+}
+
 function bindUsageControls() {
   $("usage-toggle").addEventListener("click", () => setUsageExpanded(!state.usageExpanded));
   $("usage-body").hidden = !state.usageExpanded;
   $("usage-toggle").setAttribute("aria-expanded", String(state.usageExpanded));
   $("usage-period").addEventListener("change", (e) => {
+    if (e.target.value === "custom") {
+      if (state.usageLastCustom) {
+        $("usage-start").value = state.usageLastCustom.start;
+        $("usage-end").value = state.usageLastCustom.end;
+      }
+      if (!usageApplyCustom()) {
+        // Keep the previously active period when no valid range is set
+        $("usage-period").value = state.usagePeriod;
+      }
+      return;
+    }
     state.usagePeriod = e.target.value;
+    state.usageLastPeriod = e.target.value;
     state.usageCustom = null;
+    usageShowCustomError("");
     usageResetView();
   });
   $("usage-model").addEventListener("change", (e) => {
     state.usageModel = e.target.value;
     usageResetView();
   });
-  $("usage-custom-btn").addEventListener("click", () => {
-    const start = $("usage-start").value;
-    const end = $("usage-end").value;
-    if (!start || !end || new Date(end) <= new Date(start)) {
-      alert("Pick a start before the end for a custom range.");
-      return;
-    }
-    state.usageCustom = { start, end };
-    usageResetView();
-  });
+  $("usage-custom-btn").addEventListener("click", usageApplyCustom);
   $("usage-metric").addEventListener("change", (e) => {
     if (state.usageView) state.usageView.metric = e.target.value;
     if (state.usage) renderUsageChart(state.usage);
@@ -1984,6 +2016,11 @@ function bindUsageControls() {
   $("usage-prev").addEventListener("click", () => usageShift(-1));
   $("usage-next").addEventListener("click", () => usageShift(1));
   $("usage-now").addEventListener("click", () => {
+    if (state.usagePeriod === "custom") {
+      state.usagePeriod = state.usageLastPeriod;
+      $("usage-period").value = state.usagePeriod;
+      usageShowCustomError("");
+    }
     state.usageCustom = null;
     usageResetView();
   });

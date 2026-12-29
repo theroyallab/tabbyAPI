@@ -117,6 +117,7 @@
                 <option value="month">Month</option>
                 <option value="year">Year</option>
                 <option value="lifetime" selected>Lifetime</option>
+                <option value="custom">Custom range</option>
               </select>
             </label>
             <label>Model
@@ -126,6 +127,7 @@
             <label class="usage-custom">To <input id="usage-end" type="datetime-local"></label>
             <button id="usage-custom-btn" class="small-button" type="button">Custom range</button>
           </div>
+          <p id="usage-custom-error" class="hint usage-custom-error" hidden></p>
           <div id="usage-totals" class="usage-totals"></div>
           <div class="usage-chart-head">
             <div class="usage-nav">
@@ -152,6 +154,7 @@
           <figure class="chart usage-chart-figure">
             <canvas id="usage-chart" height="220"></canvas>
           </figure>
+          <h3 class="usage-models-heading">Model breakdown</h3>
           <div id="usage-models" class="usage-models"></div>
           <p id="usage-note" class="hint"></p>
           <div id="usage-tooltip" class="usage-tooltip" hidden></div>

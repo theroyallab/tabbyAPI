@@ -742,11 +742,23 @@ button.bar-button:hover { border-color: var(--accent); }
   font-variant-numeric: tabular-nums;
 }
 
+.usage-models-heading {
+  border-top: 1px solid var(--border);
+  margin: 12px 0 6px;
+  padding-top: 10px;
+  font-size: 13px;
+}
+
 .usage-models {
   display: flex;
   flex-direction: column;
   gap: 4px;
   margin-top: 10px;
+}
+
+.usage-custom-error {
+  margin: 6px 0 0;
+  color: var(--danger);
 }
 
 .usage-model-row {

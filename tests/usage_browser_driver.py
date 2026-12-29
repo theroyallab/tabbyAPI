@@ -91,6 +91,8 @@ def main(base: str) -> int:
                 ) > 0,
                 f"{period}: chart rows carry tokens",
             )
+            check("test-model" in page.inner_text("#usage-models"),
+                  f"{period}: model breakdown shows seeded model")
             # Full page reload, then re-select the period and re-verify
             page.reload()
             page.wait_for_selector("#usage-toggle")
@@ -112,6 +114,62 @@ def main(base: str) -> int:
                 ) > 0,
                 f"{period}: chart rows after reload",
             )
+        # Custom range: applying a valid range selects "custom" in the
+        # period dropdown; predefined periods disable the date fields;
+        # re-selecting custom restores the last values; invalid dates
+        # keep the active period and show an error; a future range
+        # shows the empty-period hint instead of lifetime data.
+        def set_range(hours_back, hours_forward):
+            page.evaluate(
+                """([back, fwd]) => {
+                    const fmt = d => d.toISOString().slice(0, 16);
+                    const now = Date.now();
+                    document.querySelector('#usage-start').value =
+                        fmt(new Date(now - back * 3600e3));
+                    document.querySelector('#usage-end').value =
+                        fmt(new Date(now + fwd * 3600e3));
+                }""",
+                [hours_back, hours_forward],
+            )
+
+        page.select_option("#usage-period", "lifetime")
+        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.length > 0")
+        set_range(2, 1)
+        page.click("#usage-custom-btn")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-period').value === 'custom' "
+            "&& document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+        )
+        check("test-model" in page.inner_text("#usage-models"),
+              "custom range: model breakdown follows the range")
+        page.select_option("#usage-period", "week")
+        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.length > 0")
+        check(page.eval_on_selector("#usage-period", "el => el.value") == "week",
+              "predefined period deactivates the custom filter")
+        page.select_option("#usage-period", "custom")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+        )
+        check(page.eval_on_selector("#usage-start", "el => el.value") != ""
+              and page.eval_on_selector("#usage-end", "el => el.value") != "",
+              "re-selecting custom restores last date values")
+        set_range(1, -1)  # end before start: invalid
+        page.click("#usage-custom-btn")
+        check(not page.eval_on_selector("#usage-custom-error", "el => el.hidden")
+              and page.eval_on_selector("#usage-period", "el => el.value") == "custom",
+              "invalid range keeps active period and shows an error")
+        set_range(-48, 49)  # future range: no data
+        page.click("#usage-custom-btn")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-models').textContent.includes('No model activity')"
+        )
+        check(all(t in ("0", "–") for t in page.eval_on_selector_all(
+            ".usage-stat-value", "els => els.map(e => e.textContent)")),
+            "future range shows zero totals, not lifetime data")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-today').textContent.includes('today:')"
+        )
+        check(True, "header still shows today's total regardless of period")
         # Drill down needs a coarser view: switch to week (day granularity)
         prev_label = page.eval_on_selector("#usage-range-label", "el => el.textContent")
         page.select_option("#usage-period", "week")
