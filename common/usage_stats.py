@@ -615,45 +615,90 @@ class UsageStatsStore:
         return result
 
     def models(self) -> list[dict]:
-        """Per-model lifetime summary: loads, loaded time, inference time, speeds."""
+        """Per-model lifetime summary (kept for compatibility)."""
+        return self.models_in_period("lifetime")
+
+    def models_in_period(
+        self,
+        period: str = "lifetime",
+        model: Optional[str] = None,
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+    ) -> list[dict]:
+        """Per-model statistics restricted to the selected period.
+
+        Token totals come from query(), so since_* periods use exact
+        session records and bucket periods use hourly buckets. Load
+        counts and loaded time use model_sessions clipped to the
+        period bounds, so a session spanning a boundary contributes
+        only its overlapping part. For since_model_load each model is
+        measured from its own latest load.
+        """
         if not self._require():
             return []
-        with self._lock:
-            names = [
-                r[0]
-                for r in self._conn.execute(
-                    "SELECT DISTINCT model FROM buckets UNION SELECT DISTINCT model FROM model_sessions"
-                ).fetchall()
-            ]
-            now = time.time()
-            out = []
-            for name in sorted(names):
-                totals = self._sum_buckets(0.0, now, name)
+        now = time.time()
+        if period == "since_server_start":
+            lo, hi = self._current_server_session_bounds(now)
+        elif period == "since_model_load":
+            lo, hi = 0.0, now  # replaced per model below
+        elif start is not None and end is not None:
+            lo, hi = start, end
+        else:
+            lo, hi = self.period_bounds(period)
+        names = [model] if model else self.models_for_period(period, start, end)
+        out = []
+        for name in sorted(set(names)):
+            if period == "since_model_load":
+                lo, hi = self._latest_model_session_bounds(name, now)
+            totals = self.query(period, name, start, end)
+            with self._lock:
                 sessions = self._conn.execute(
-                    "SELECT started_at, ended_at FROM model_sessions WHERE model = ?", (name,)
+                    "SELECT started_at, ended_at FROM model_sessions "
+                    "WHERE model = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)",
+                    (name, hi, lo),
                 ).fetchall()
-                loaded = sum((ended or now) - started for started, ended in sessions)
-                out.append(
-                    {
-                        "model": name,
-                        "loads": len(sessions),
-                        "loaded_seconds": loaded,
-                        "inference_seconds": totals["prefill_seconds"] + totals["gen_seconds"],
-                        "requests": totals["requests"],
-                        "failed": totals["failed"],
-                        "aborted": totals["aborted"],
-                        "input_tokens": totals["input_tokens"],
-                        "cached_total": totals["cached_vram"] + totals["cached_ram"] + totals["cached_disk"],
-                        "output_tokens": totals["output_tokens"],
-                        "prefill_tps": totals["uncached"] / totals["prefill_seconds"]
-                        if totals["prefill_seconds"] > 0
-                        else None,
-                        "gen_tps": totals["output_tokens"] / totals["gen_seconds"]
-                        if totals["gen_seconds"] > 0
-                        else None,
-                    }
-                )
+            loaded = sum(
+                max(0.0, min(ended or now, hi) - max(started, lo))
+                for started, ended in sessions
+            )
+            out.append(
+                {
+                    "model": name,
+                    "loads": len(sessions),
+                    "loaded_seconds": loaded,
+                    "inference_seconds": totals["prefill_seconds"] + totals["gen_seconds"],
+                    "requests": totals["requests"],
+                    "failed": totals["failed"],
+                    "aborted": totals["aborted"],
+                    "input_tokens": totals["input_tokens"],
+                    "cached_total": totals["cached_total"],
+                    "output_tokens": totals["output_tokens"],
+                    "prefill_tps": totals["prefill_tps"],
+                    "gen_tps": totals["gen_tps"],
+                }
+            )
         return out
+
+    def _current_server_session_bounds(self, now: float) -> tuple[float, float]:
+        if not self._require():
+            return 0.0, now
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT started_at FROM server_sessions WHERE ended_at IS NULL "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return (float(row[0]) if row else 0.0), now
+
+    def _latest_model_session_bounds(self, model: str, now: float) -> tuple[float, float]:
+        if not self._require():
+            return 0.0, now
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT started_at FROM model_sessions WHERE model = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (model,),
+            ).fetchone()
+        return (float(row[0]) if row else 0.0), now
 
     def models_for_period(
         self,

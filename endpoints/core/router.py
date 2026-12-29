@@ -477,7 +477,7 @@ async def usage_statistics(
                 for name, entry in (stats_cfg.api_prices or {}).items()
             },
         },
-        models=usage_stats.models(),
+        models=usage_stats.models_in_period(period, model, start, end),
         first_record=usage_stats.first_record(),
     )
 

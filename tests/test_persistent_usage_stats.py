@@ -135,6 +135,45 @@ class StoreTests(unittest.TestCase):
         # The previous model's latest session is still queryable by filter
         self.assertEqual(self.store.query("since_model_load", "m1")["requests"], 2)
 
+    def test_models_in_period_filters_tokens_and_clips_sessions(self):
+        now = time.time()
+        # m1 active in a session spanning the period start; m2 only old data
+        self.store.record_model_load("m1")
+        self.record(model="m1", when=now - 3600, input_tokens=100)
+        self.record(model="m2", when=now - 3 * 86400, input_tokens=200)
+        rows = {m["model"]: m for m in self.store.models_in_period("lifetime")}
+        self.assertEqual(rows["m1"]["input_tokens"], 100)
+        self.assertEqual(rows["m2"]["input_tokens"], 200)
+        # A narrow custom window excludes the old m2 request and clips
+        # m1's loaded time to the window (hour buckets: keep the window
+        # start well before the m1 request's hour)
+        window = self.store.models_in_period("custom", start=now - 5400, end=now + 60)
+        self.assertEqual([m["model"] for m in window], ["m1"])
+        self.assertEqual(window[0]["input_tokens"], 100)
+        self.assertLess(window[0]["loaded_seconds"], 5400 + 60)
+        # Model filter restricts the breakdown to one model
+        filtered = self.store.models_in_period("lifetime", "m2")
+        self.assertEqual([m["model"] for m in filtered], ["m2"])
+
+    def test_models_in_period_since_sessions(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        self.store.record_model_load("m2")
+        self.record(model="m2")
+        by_server = {m["model"]: m for m in self.store.models_in_period("since_server_start")}
+        self.assertEqual(by_server["m1"]["requests"], 1)
+        self.assertEqual(by_server["m2"]["requests"], 1)
+        by_load = {m["model"]: m for m in self.store.models_in_period("since_model_load")}
+        self.assertEqual(by_load["m2"]["requests"], 1)
+        self.assertEqual(by_load["m1"]["requests"], 1)
+        self.assertEqual(by_load["m1"]["loads"], 1)
+        # Empty period: no activity, no rows
+        self.assertEqual(
+            self.store.models_in_period("custom", start=time.time() + 7200, end=time.time() + 10800),
+            [],
+        )
+
     def test_persistence_across_reopen(self):
         self.record()
         self.store.close()
