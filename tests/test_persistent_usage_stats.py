@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from common.config_models import StatisticsConfig
-from common.usage_stats import UsageStatsStore, estimate_costs
+from common.usage_stats import UsageStatsStore, _hour_bucket, estimate_costs
 
 
 def make_store(tmp, enabled=True):
@@ -173,6 +173,93 @@ class StoreTests(unittest.TestCase):
             self.store.models_in_period("custom", start=time.time() + 7200, end=time.time() + 10800),
             [],
         )
+
+    def _insert_busy_interval(self, start, end, model="m1", checkpointed_until=None):
+        self.store._conn.execute(
+            "INSERT INTO busy_intervals (model, started_at, ended_at, checkpointed_until) "
+            "VALUES (?, ?, ?, ?)",
+            (model, start, end, checkpointed_until if checkpointed_until is not None else end),
+        )
+        self.store._conn.commit()
+
+    def test_busy_time_parallel_requests_counted_once(self):
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        self.store.begin_request()
+        self.store.begin_request()
+        time.sleep(0.1)
+        self.store.end_request()
+        self.store.end_request()
+        self.store.end_request()
+        busy = self.store.query("lifetime")["busy_seconds"]
+        self.assertGreater(busy, 0.05)
+        self.assertLess(busy, 0.25)  # not 3x the single-request duration
+
+    def test_busy_time_hour_boundary_split(self):
+        now = time.time()
+        boundary = int(now // 3600) * 3600  # current hour start
+        self._insert_busy_interval(boundary - 60, boundary + 60)
+        self.store._add_busy_segment(boundary - 60, boundary + 60, "m1")
+        rows = dict(
+            self.store._conn.execute(
+                "SELECT bucket_start, busy_seconds FROM buckets"
+            ).fetchall()
+        )
+        self.assertAlmostEqual(rows[_hour_bucket(boundary - 60)], 60.0)
+        self.assertAlmostEqual(rows[_hour_bucket(boundary + 60)], 60.0)
+        self.assertAlmostEqual(self.store.query("lifetime")["busy_seconds"], 120.0)
+
+    def test_busy_time_crash_recovery_closes_at_checkpoint(self):
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store._checkpoint_open_interval(time.time())
+        self.store.start_server()
+        row = self.store._conn.execute(
+            "SELECT started_at, ended_at, checkpointed_until FROM busy_intervals"
+        ).fetchone()
+        self.assertIsNotNone(row[1])  # ended_at set by recovery
+        self.assertEqual(row[1], row[2])  # closed at last checkpoint
+        self.assertEqual(self.store._active_requests, 0)
+
+    def test_busy_time_model_attribution_on_load(self):
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.02)
+        self.store.record_model_load("m2")
+        time.sleep(0.02)
+        self.store.end_request()
+        rows = self.store._conn.execute(
+            "SELECT model, started_at, ended_at FROM busy_intervals ORDER BY id"
+        ).fetchall()
+        self.assertEqual([r[0] for r in rows], ["m1", "m2"])
+        self.assertTrue(all(r[2] is not None for r in rows))
+
+    def test_parallel_tokens_and_api_cost_fully_summed(self):
+        # Busy time is de-duplicated, tokens and API costs are not
+        cfg = StatisticsConfig(
+            power_watts=3600,
+            electricity_price_per_kwh=1.0,
+            api_price_input_per_million=3.0,
+            api_price_cached_per_million=0.3,
+            api_price_output_per_million=15.0,
+        )
+        self.store.record_model_load("m1")
+        for _ in range(3):
+            self.store.begin_request()
+        time.sleep(0.1)
+        for _ in range(3):
+            self.store.end_request()
+            self.record(model="m1", input_tokens=1000, cached_vram=600,
+                        cached_ram=200, cached_disk=0, output_tokens=50)
+        totals = self.store.query("lifetime")
+        self.assertEqual(totals["input_tokens"], 3000)
+        self.assertEqual(totals["output_tokens"], 150)
+        self.assertLess(totals["busy_seconds"], 0.25)
+        costs = estimate_costs(totals, cfg)
+        # Full token sums: 3 x (200 uncached * 3 + 800 cached * 0.3 + 50 out * 15) / 1e6
+        self.assertAlmostEqual(costs["api_cost"], 3 * (200 * 3.0 + 800 * 0.3 + 50 * 15.0) / 1e6)
+        self.assertLess(costs["electricity_kwh"], 0.25 / 3600 * 3.6)
 
     def test_persistence_across_reopen(self):
         self.record()

@@ -77,12 +77,19 @@ CREATE TABLE IF NOT EXISTS session_records (
 );
 CREATE INDEX IF NOT EXISTS idx_session_records_server ON session_records (server_session_id);
 CREATE INDEX IF NOT EXISTS idx_session_records_model ON session_records (model_session_id);
+CREATE TABLE IF NOT EXISTS busy_intervals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    checkpointed_until REAL NOT NULL
+);
 """
 
 _BUCKET_COLUMNS = (
     "requests, failed, aborted, input_tokens, cached_vram, cached_ram, "
     "cached_disk, uncached, output_tokens, recomputed_prefill, "
-    "prefill_seconds, gen_seconds"
+    "prefill_seconds, gen_seconds, busy_seconds"
 )
 
 
@@ -120,6 +127,7 @@ def _empty_totals() -> dict:
         "recomputed_prefill": 0,
         "prefill_seconds": 0.0,
         "gen_seconds": 0.0,
+        "busy_seconds": 0.0,
     }
 
 
@@ -139,6 +147,11 @@ class UsageStatsStore:
         self._warned = False
         self._server_session_id: Optional[int] = None
         self._model_session_id: Optional[int] = None
+        self._active_requests = 0
+        self._current_model: Optional[str] = None
+        self._busy_interval_id: Optional[int] = None
+        self._checkpoint_thread: Optional[threading.Thread] = None
+        self._checkpoint_stop = threading.Event()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -154,13 +167,17 @@ class UsageStatsStore:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript(_SCHEMA)
-                # Migrate buckets created before recomputed_prefill existed
+                # Migrate buckets created before recomputed_prefill / busy_seconds existed
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(buckets)").fetchall()
                 ]
                 if "recomputed_prefill" not in columns:
                     conn.execute(
                         "ALTER TABLE buckets ADD COLUMN recomputed_prefill INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "busy_seconds" not in columns:
+                    conn.execute(
+                        "ALTER TABLE buckets ADD COLUMN busy_seconds REAL NOT NULL DEFAULT 0.0"
                     )
                 conn.commit()
                 self._conn = conn
@@ -172,6 +189,7 @@ class UsageStatsStore:
                 return False
 
     def close(self) -> None:
+        self._checkpoint_stop.set()
         with self._lock:
             if self._conn is not None:
                 try:
@@ -214,6 +232,121 @@ class UsageStatsStore:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
 
+    # -- busy-time tracking --------------------------------------------------
+    # Machine busy time is the union of active request intervals: the
+    # first active request opens an interval, the last one closes it,
+    # so parallel requests never inflate it. Only electricity costs
+    # use it; token counts are always summed per request.
+
+    def begin_request(self) -> None:
+        """Mark one request as active (started prefill/generation)."""
+        if not self._require():
+            return
+        with self._lock:
+            self._active_requests += 1
+            if self._active_requests == 1:
+                self._open_busy_interval(time.time())
+                self._ensure_checkpoint_thread()
+
+    def end_request(self) -> None:
+        """Mark one request as finished."""
+        if not self._require():
+            return
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._close_busy_interval(time.time())
+
+    def _open_busy_interval(self, now: float) -> None:
+        cursor = self._conn.execute(
+            "INSERT INTO busy_intervals (model, started_at, checkpointed_until) "
+            "VALUES (?, ?, ?)",
+            (self._current_model, now, now),
+        )
+        self._busy_interval_id = cursor.lastrowid
+
+    def _add_busy_segment(self, start: float, end: float, model: Optional[str]) -> None:
+        """Add [start, end] to busy_seconds, split at hour boundaries."""
+        cursor = start
+        while cursor < end:
+            nxt = min(end, (int(cursor // 3600) + 1) * 3600)
+            self._conn.execute(
+                "INSERT INTO buckets (bucket_start, model, busy_seconds) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(bucket_start, model) DO UPDATE SET "
+                "busy_seconds = busy_seconds + excluded.busy_seconds",
+                (_hour_bucket(cursor), model or "unknown", nxt - cursor),
+            )
+            cursor = nxt
+
+    def _checkpoint_open_interval(self, now: float) -> None:
+        if self._busy_interval_id is None:
+            return
+        row = self._conn.execute(
+            "SELECT model, checkpointed_until FROM busy_intervals WHERE id = ?",
+            (self._busy_interval_id,),
+        ).fetchone()
+        if row and now > row[1]:
+            self._add_busy_segment(row[1], now, row[0])
+            self._conn.execute(
+                "UPDATE busy_intervals SET checkpointed_until = ? WHERE id = ?",
+                (now, self._busy_interval_id),
+            )
+            self._conn.commit()
+
+    def _close_busy_interval(self, now: float) -> None:
+        if self._busy_interval_id is None:
+            return
+        self._checkpoint_open_interval(now)
+        self._conn.execute(
+            "UPDATE busy_intervals SET ended_at = ? WHERE id = ?",
+            (now, self._busy_interval_id),
+        )
+        self._conn.commit()
+        self._busy_interval_id = None
+
+    def _ensure_checkpoint_thread(self) -> None:
+        if self._checkpoint_thread is not None and self._checkpoint_thread.is_alive():
+            return
+        self._checkpoint_stop.clear()
+
+        def loop() -> None:
+            while not self._checkpoint_stop.wait(30.0):
+                try:
+                    with self._lock:
+                        if self._conn is not None:
+                            self._checkpoint_open_interval(time.time())
+                except Exception:  # noqa: BLE001 - checkpointing must not crash
+                    pass
+
+        self._checkpoint_thread = threading.Thread(
+            target=loop, name="usage-stats-checkpoint", daemon=True
+        )
+        self._checkpoint_thread.start()
+
+    def _busy_seconds_in_range(self, lo: float, hi: float, model: Optional[str]) -> float:
+        if not self._require():
+            return 0.0
+        with self._lock:
+            if model:
+                rows = self._conn.execute(
+                    "SELECT started_at, ended_at FROM busy_intervals "
+                    "WHERE model = ? AND started_at < ? AND (ended_at IS NULL OR ended_at > ?)",
+                    (model, hi, lo),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT started_at, ended_at FROM busy_intervals "
+                    "WHERE started_at < ? AND (ended_at IS NULL OR ended_at > ?)",
+                    (hi, lo),
+                ).fetchall()
+            now = time.time()
+            return sum(
+                min(ended or now, hi) - max(started, lo)
+                for started, ended in rows
+                if min(ended or now, hi) > max(started, lo)
+            )
+
     # -- server / model lifecycle ------------------------------------------
 
     def start_server(self) -> None:
@@ -227,6 +360,22 @@ class UsageStatsStore:
             return
         with self._lock:
             now = time.time()
+            # Recover from a previous process: close any interval left
+            # open by a crash at its last checkpoint, discarding at most
+            # one checkpoint interval of unrecorded time
+            row = self._conn.execute(
+                "SELECT id, model, checkpointed_until FROM busy_intervals "
+                "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                self._busy_interval_id = row[0]
+                self._checkpoint_open_interval(row[2])
+                self._conn.execute(
+                    "UPDATE busy_intervals SET ended_at = ? WHERE id = ?",
+                    (row[2], row[0]),
+                )
+                self._busy_interval_id = None
+            self._active_requests = 0
             self._set_meta("server_start", repr(now))
             self._conn.execute(
                 "UPDATE server_sessions SET ended_at = ? WHERE ended_at IS NULL", (now,)
@@ -244,6 +393,12 @@ class UsageStatsStore:
             return
         with self._lock:
             now = time.time()
+            # Attribute busy time to the newly loaded model
+            if self._busy_interval_id is not None:
+                self._close_busy_interval(now)
+            self._current_model = model
+            if self._active_requests > 0:
+                self._open_busy_interval(now)
             self._set_meta("last_model_load", repr(now))
             self._set_meta("last_model", model)
             self._conn.execute(
@@ -268,6 +423,11 @@ class UsageStatsStore:
         if not self._require():
             return
         with self._lock:
+            if self._busy_interval_id is not None:
+                self._close_busy_interval(time.time())
+            self._current_model = None
+            if self._active_requests > 0:
+                self._open_busy_interval(time.time())
             row = self._conn.execute(
                 "SELECT id FROM model_sessions WHERE ended_at IS NULL "
                 "ORDER BY id DESC LIMIT 1"
@@ -307,7 +467,7 @@ class UsageStatsStore:
             bucket = _hour_bucket(finished_at)
             self._conn.execute(
                 f"INSERT INTO buckets (bucket_start, model, {_BUCKET_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(bucket_start, model) DO UPDATE SET "
                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in _BUCKET_COLUMNS.split(", ")),
                 (
@@ -325,6 +485,7 @@ class UsageStatsStore:
                     int(recomputed_prefill or 0),
                     float(prefill_seconds or 0.0),
                     float(gen_seconds or 0.0),
+                    0.0,  # busy_seconds is tracked separately
                 ),
             )
             # Exact per-request record for the current sessions only;
@@ -489,11 +650,13 @@ class UsageStatsStore:
         """Totals for a period, plus derived weighted rates and hit rate."""
         if period == "since_server_start":
             totals, lo, hi = self._sum_session_records("server", model)
+            totals["busy_seconds"] = self._busy_seconds_in_range(lo, hi, model)
             totals["period_start"] = lo
             totals["period_end"] = hi
             return self._finalize_totals(totals)
         if period == "since_model_load":
             totals, lo, hi = self._sum_session_records("model", model)
+            totals["busy_seconds"] = self._busy_seconds_in_range(lo, hi, model)
             totals["period_start"] = lo
             totals["period_end"] = hi
             return self._finalize_totals(totals)
@@ -502,6 +665,10 @@ class UsageStatsStore:
         else:
             lo, hi = self.period_bounds(period)
         totals = self._sum_buckets(lo, hi, model)
+        if totals["busy_seconds"] == 0 and totals["prefill_seconds"] + totals["gen_seconds"] > 0:
+            # Historical buckets recorded before busy tracking: fall
+            # back to the per-request sum, still marked as an estimate
+            totals["busy_seconds"] = totals["prefill_seconds"] + totals["gen_seconds"]
         totals["period_start"] = lo
         totals["period_end"] = hi
         return self._finalize_totals(totals)

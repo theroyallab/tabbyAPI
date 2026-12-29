@@ -3175,6 +3175,7 @@ class ExllamaV3Container:
         stopped_at_output = False
         prefill_start_time: float | None = None
         prefill_cached_tokens = 0
+        stats_busy_started = False
 
         # Get the generation status once it's ready
         try:
@@ -3183,6 +3184,16 @@ class ExllamaV3Container:
 
                 stage = result.get("stage")
                 if stage == "started":
+                    if not stats_busy_started:
+                        # The job is scheduled and begins prefill: machine
+                        # busy time starts here, not during queue waiting
+                        stats_busy_started = True
+                        try:
+                            from common.usage_stats import usage_stats as _usage_stats
+
+                            _usage_stats.begin_request()
+                        except Exception:  # noqa: BLE001 - statistics must never break inference
+                            pass
                     # The started event carries no counts; the job knows how
                     # much of its prompt was found in the cache at allocation
                     prefill_cached_tokens = self._job_cached_tokens(job)
@@ -3370,6 +3381,13 @@ class ExllamaV3Container:
 
             raise ex
         finally:
+            if stats_busy_started:
+                try:
+                    from common.usage_stats import usage_stats as _usage_stats
+
+                    _usage_stats.end_request()
+                except Exception:  # noqa: BLE001 - statistics must never break inference
+                    pass
             status_display.remove_job(request_id)
             self.job_phases.pop(request_id, None)
 

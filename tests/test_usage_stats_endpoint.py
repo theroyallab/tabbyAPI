@@ -107,20 +107,21 @@ class UsageStatsEndpointTests(unittest.TestCase):
         self.assertEqual(resp.totals.requests, 0)
 
     def test_parallel_requests_busy_time_union(self):
-        # Two requests finishing at the same time with 10s busy time
-        # each must count as 10s of machine time, not 20s
+        # Two overlapping active requests count as one busy interval:
+        # the machine is busy once, not twice
         self.store.start_server()
         self.store.record_model_load("m1")
-        now = time.time()
-        for _ in range(2):
-            self.store.record_request(
-                "m1", "completed", 100, 50, 0, 0, 10, 5.0, 5.0, when=now
-            )
+        self.store.begin_request()
+        self.store.begin_request()
+        time.sleep(0.1)
+        self.store.end_request()
+        self.store.end_request()
         totals = self.store.query("since_server_start")
-        self.assertAlmostEqual(totals["busy_seconds"], 10.0)
+        self.assertGreater(totals["busy_seconds"], 0.05)
+        self.assertLess(totals["busy_seconds"], 0.25)
         cfg = StatisticsConfig(enabled=True, power_watts=3600, electricity_price_per_kwh=1.0)
         resp = call_endpoint(self.store, cfg, period="since_server_start")
-        self.assertAlmostEqual(resp.totals.electricity_kwh, 10.0 / 3600.0 * 3.6)
+        self.assertLess(resp.totals.electricity_kwh, 0.25 / 3600.0 * 3.6)
 
 
 if __name__ == "__main__":
