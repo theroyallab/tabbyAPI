@@ -25,6 +25,7 @@ import {
   drillTarget,
   fmtAxis,
   fmtCount,
+  fmtDuration as fmtDurationShared,
   granularityForSpan,
   intervalCosts,
   intervalLabel,
@@ -111,10 +112,7 @@ function fmtRate(r) {
 
 function fmtDuration(seconds) {
   if (seconds === null || seconds === undefined) return "";
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  return fmtDurationShared(seconds);
 }
 
 function fmtBytes(bytes) {
@@ -1485,13 +1483,15 @@ function usageViewParams() {
 }
 
 function usageBaseView() {
+  // Preserve the selected metric across period/model resets
+  const metric = state.usageView?.metric || $("usage-metric")?.value || "tokens";
   if (state.usageCustom) {
     return {
       kind: "custom",
       start: new Date(state.usageCustom.start).getTime(),
       end: new Date(state.usageCustom.end).getTime(),
       granularity: granularityForSpan(new Date(state.usageCustom.end) - new Date(state.usageCustom.start)),
-      metric: "tokens",
+      metric,
       hidden: new Set(),
       back: [],
     };
@@ -1506,7 +1506,7 @@ function usageBaseView() {
     since_server_start: "hour",
     since_model_load: "hour",
   }[state.usagePeriod];
-  return { kind: "period", period: state.usagePeriod, granularity: periodGranularity ?? null, metric: "tokens", hidden: new Set(), back: [] };
+  return { kind: "period", period: state.usagePeriod, granularity: periodGranularity ?? null, metric, hidden: new Set(), back: [] };
 }
 
 async function fetchUsage(force = false) {
@@ -1639,6 +1639,7 @@ function renderUsage() {
       el("span", {}, `${m.loads.toLocaleString()} loads`),
       el("span", {}, `loaded ${fmtDuration(m.loaded_seconds)}`),
       el("span", {}, `inference ${fmtDuration(m.inference_seconds)}`),
+      el("span", {}, `busy ${fmtDuration(m.busy_seconds ?? 0)}`),
       el("span", {}, `${fmtCount(m.input_tokens)} in / ${fmtCount(m.output_tokens)} out`),
       el("span", {}, m.prefill_tps === null ? "–" : `${fmtRate(m.prefill_tps)} T/s prefill`),
       el("span", {}, m.gen_tps === null ? "–" : `${fmtRate(m.gen_tps)} T/s gen`),
@@ -1690,6 +1691,7 @@ function usageMetricValue(p, metric, settings) {
     case "hit_rate": return d.hitRate ?? 0;
     case "requests": return d.requests;
     case "inference_seconds": return d.inferenceSeconds;
+    case "busy_seconds": return p.busy_seconds ?? d.inferenceSeconds;
     case "electricity": return intervalCosts(p, settings)?.electricity ?? 0;
     case "api_cost": return intervalCosts(p, settings)?.api ?? 0;
     default: return 0;
@@ -1709,14 +1711,19 @@ function renderUsageChart(data) {
   }
   const granularity = view.granularity || data.granularity || "day";
   const metric = view.metric || "tokens";
+  if ($("usage-metric").value !== metric) $("usage-metric").value = metric;
   const settings = usageCostSettings(data);
   const byStart = new Map((data.series || []).map((p) => [p.bucket_start, p]));
   const nowSec = Math.floor(Date.now() / 1000);
   let intervals;
-  if (view.kind === "period") {
+  if (data.first_record === null || data.first_record === undefined) {
+    // No records at all: show an empty state instead of inventing
+    // intervals from the Unix epoch
+    intervals = [];
+  } else if (view.kind === "period") {
     const t = data.totals;
     // Lifetime starts at epoch 0; never draw intervals before the first record
-    const from = Math.max(Math.floor(t.period_start), Math.floor(data.first_record ?? 0));
+    const from = Math.max(Math.floor(t.period_start), Math.floor(data.first_record));
     intervals = intervalSequence(from, Math.floor(t.period_end), granularity);
   } else {
     intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
@@ -1726,7 +1733,10 @@ function renderUsageChart(data) {
     ...iv,
     point: byStart.get(iv.start) || null,
     future: iv.start >= nowSec,
-    unrecorded: firstRecord !== null && firstRecord !== undefined && iv.start + 1 < firstRecord,
+    // Unrecorded only when the whole interval ends at or before the
+    // first record; the interval containing the first record must
+    // draw its bar (iv.start can precede firstRecord by alignment)
+    unrecorded: firstRecord !== null && firstRecord !== undefined && iv.end <= firstRecord,
   }));
   // Legend (token view only)
   const legend = $("usage-legend");
@@ -1757,7 +1767,7 @@ function renderUsageChart(data) {
   const last = rows[rows.length - 1];
   $("usage-range-label").textContent = first && last
     ? `${intervalTitle(first.start, granularity)}${first.start !== last.start ? ` – ${intervalTitle(last.start, granularity)}` : ""}`
-    : "";
+    : (data.first_record === null || data.first_record === undefined ? "No data yet" : "");
   const crumb = $("usage-breadcrumb");
   if (view.back.length) {
     crumb.hidden = false;
@@ -1784,6 +1794,15 @@ function drawUsageBars(canvas, rows, granularity, metric, settings, view, data) 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
   const pad = { left: 52, right: 10, top: 10, bottom: 26 };
+  if (rows.length === 0) {
+    ctx.fillStyle = cssVar("--fg-muted", "#888");
+    ctx.font = `13px ${cssVar("--sans", "sans-serif")}`;
+    ctx.textAlign = "center";
+    ctx.fillText("No data yet", width / 2, height / 2);
+    canvas._usageRows = rows;
+    canvas._usageGeometry = { pad, slot: 0, barW: 0, granularity, metric, settings, view, data };
+    return;
+  }
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
   const slot = rows.length ? plotW / rows.length : plotW;
@@ -1805,7 +1824,7 @@ function drawUsageBars(canvas, rows, granularity, metric, settings, view, data) 
     ctx.stroke();
     ctx.fillStyle = muted;
     ctx.textAlign = "right";
-    ctx.fillText(fmtAxis(tick), pad.left - 6, yy + 4);
+      ctx.fillText(fmtAxis(tick, metric), pad.left - 6, yy + 4);
   }
   ctx.textAlign = "center";
   const stride = thinStride(rows.length, Math.max(4, Math.floor(plotW / 56)));
@@ -1918,6 +1937,8 @@ function usageShowTooltip(canvas, row, event) {
     ["Requests", `${fmt(p.requests || 0)} completed · ${fmt(p.failed || 0)} failed · ${fmt(p.aborted || 0)} aborted`],
     ["Prefill", d.prefillTps === null ? "–" : `${fmtRate(d.prefillTps)} T/s`],
     ["Generation", d.genTps === null ? "–" : `${fmtRate(d.genTps)} T/s`],
+    ["Inference time (summed)", fmtDurationShared(d.inferenceSeconds)],
+    ["Busy time (overlap-free)", fmtDurationShared(p.busy_seconds ?? d.inferenceSeconds)],
   ];
   if (costs?.electricity != null) {
     rows.push(["Electricity (est.)", `${costs.electricity.toFixed(2)} (${costs.kwh.toFixed(3)} kWh)`]);
@@ -1936,7 +1957,12 @@ function usageShowTooltip(canvas, row, event) {
   const canvasRect = canvas.getBoundingClientRect();
   const tipRect = tip.getBoundingClientRect();
   let left = canvasRect.left - cardRect.left + (event?.clientX ? event.clientX - cardRect.left : canvasRect.width / 2);
-  let top = canvasRect.top - cardRect.top - tipRect.height - 8;
+  // Prefer above the chart, but flip below when there is no room
+  // above (avoids covering the period/model controls)
+  const above = canvasRect.top - cardRect.top - tipRect.height - 8;
+  const below = canvasRect.bottom - cardRect.top + 8;
+  let top = above >= 4 ? above
+    : Math.min(below, cardRect.height - tipRect.height - 4);
   left = Math.max(4, Math.min(left - tipRect.width / 2, cardRect.width - tipRect.width - 4));
   top = Math.max(4, top);
   tip.style.left = `${left}px`;

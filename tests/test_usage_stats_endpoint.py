@@ -106,6 +106,54 @@ class UsageStatsEndpointTests(unittest.TestCase):
         self.assertFalse(resp.totals.enabled)
         self.assertEqual(resp.totals.requests, 0)
 
+    def test_busy_seconds_exposed_in_totals(self):
+        # Regression: busy_seconds was computed server-side but dropped
+        # by the UsageTotals response model
+        cfg = StatisticsConfig(enabled=True, power_watts=300, electricity_price_per_kwh=0.35)
+        for period in ("lifetime", "since_server_start", "since_model_load"):
+            resp = call_endpoint(self.store, cfg, period=period)
+            self.assertIsInstance(resp.totals.busy_seconds, float, period)
+            self.assertGreaterEqual(resp.totals.busy_seconds, 0.0, period)
+            self.assertLessEqual(
+                resp.totals.busy_seconds,
+                resp.totals.prefill_seconds + resp.totals.gen_seconds + 1e-9,
+                period,
+            )
+
+    def test_since_model_load_api_cost_uses_latest_session_only(self):
+        # Regression: unfiltered since_model_load priced every model's
+        # latest session while totals showed only the newest load
+        cfg = StatisticsConfig(
+            enabled=True,
+            api_price_input_per_million=3.0,
+            api_price_cached_per_million=0.3,
+            api_price_output_per_million=15.0,
+        )
+        self.store.record_model_load("m1")
+        self.store.record_request("m1", "completed", 1000, 600, 200, 0, 50, 0.5, 1.0, when=time.time())
+        self.store.record_model_load("m2")
+        self.store.record_request("m2", "completed", 2000, 1000, 0, 0, 100, 1.0, 2.0, when=time.time())
+        resp = call_endpoint(self.store, cfg, period="since_model_load")
+        self.assertEqual(resp.totals.input_tokens, 2000)
+        # Only m2's share: uncached 1000 * 3 + cached 1000 * 0.3 + out 100 * 15
+        self.assertAlmostEqual(resp.totals.api_cost, (1000 * 3.0 + 1000 * 0.3 + 100 * 15.0) / 1e6)
+        # Reloading the same model starts a fresh, empty session:
+        # no costs from the previous session may leak through
+        self.store.record_model_load("m2")
+        resp = call_endpoint(self.store, cfg, period="since_model_load")
+        self.assertEqual(resp.totals.input_tokens, 0)
+        self.assertEqual(resp.totals.api_cost, 0.0)
+
+    def test_empty_store_has_no_first_record(self):
+        self.store.close()
+        self.store.configure(True, Path(self.tmp.name) / "empty.sqlite3")
+        self.store.start_server()
+        resp = call_endpoint(self.store, StatisticsConfig(enabled=True), period="lifetime")
+        self.assertIsNone(resp.first_record)
+        self.assertEqual(resp.series, [])
+        self.assertEqual(resp.totals.requests, 0)
+
+
     def test_parallel_requests_busy_time_union(self):
         # Two overlapping active requests count as one busy interval:
         # the machine is busy once, not twice

@@ -444,6 +444,11 @@ async def usage_statistics(
     stats_cfg = config.statistics
     if model:
         costs = estimate_costs(totals, stats_cfg, model)
+    elif period == "since_model_load":
+        # Unfiltered totals use only the latest model session; price
+        # exactly that session (never other models' latest sessions)
+        latest = usage_stats.latest_model_session_model()
+        costs = estimate_costs(totals, stats_cfg, latest)
     else:
         # Price each model's share with its own override, then sum.
         # Models without a configured price set contribute None and

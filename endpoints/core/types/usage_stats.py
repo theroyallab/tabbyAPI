@@ -31,6 +31,13 @@ class UsageTotals(BaseModel):
     total_tokens: int = Field(description="Input plus output tokens")
     prefill_seconds: float = Field(description="Time spent on uncached input")
     gen_seconds: float = Field(description="Time spent generating")
+    busy_seconds: float = Field(
+        default=0.0,
+        description=(
+            "Overlap-free busy time (union of active request intervals); "
+            "never exceeds prefill_seconds + gen_seconds"
+        ),
+    )
     hit_rate: Optional[float] = Field(
         default=None,
         description="Cached input over all input, from cumulative counts",
@@ -67,6 +74,7 @@ class UsageSeriesPoint(BaseModel):
     total_tokens: int
     prefill_seconds: float
     gen_seconds: float
+    busy_seconds: float = 0.0
 
 
 class UsageStatsResponse(BaseModel):
@@ -92,7 +100,19 @@ class UsageModelSummary(BaseModel):
     model: str
     loads: int = Field(description="Number of model loads")
     loaded_seconds: float = Field(description="Wall-clock time the model was loaded")
-    inference_seconds: float = Field(description="Cumulative busy inference time")
+    inference_seconds: float = Field(
+        description=(
+            "Summed prefill + generation seconds over all requests in the "
+            "period; parallel requests are counted multiple times"
+        )
+    )
+    busy_seconds: float = Field(
+        default=0.0,
+        description=(
+            "Overlap-free busy time (union of active request intervals); "
+            "never exceeds inference_seconds"
+        ),
+    )
     requests: int
     failed: int
     aborted: int

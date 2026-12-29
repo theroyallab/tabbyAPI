@@ -136,6 +136,20 @@ def _add_into(target: dict, row) -> None:
         target[key] += value
 
 
+def _effective_busy(row) -> tuple:
+    """Bucket row with the busy-time fallback applied per bucket.
+
+    Buckets recorded before busy tracking carry ``busy_seconds == 0``
+    although work was done; for those, fall back to the per-request sum
+    of prefill + generation. Buckets with exact busy segments keep them,
+    so mixed historical/exact ranges neither lose the historical part
+    nor double-count the exact part.
+    """
+    if row[12] > 0:
+        return row
+    return row[:12] + (row[10] + row[11],)
+
+
 class UsageStatsStore:
     """Thread-safe SQLite store for aggregated usage statistics."""
 
@@ -411,12 +425,17 @@ class UsageStatsStore:
             self._model_session_id = cursor.lastrowid
             # Keep only the newest session's records per model, so a
             # filtered "since model load" query can still show that
-            # model's latest session after a switch
-            self._conn.execute(
-                "DELETE FROM session_records WHERE model_session_id IS NOT NULL "
-                "AND model_session_id NOT IN "
-                "(SELECT MAX(id) FROM model_sessions GROUP BY model)"
-            )
+            # model's latest session after a switch. Records belonging
+            # to the current server session must survive: "since server
+            # start" aggregates across all model loads of the process.
+            if self._server_session_id is not None:
+                self._conn.execute(
+                    "DELETE FROM session_records WHERE model_session_id IS NOT NULL "
+                    "AND server_session_id != ? "
+                    "AND model_session_id NOT IN "
+                    "(SELECT MAX(id) FROM model_sessions GROUP BY model)",
+                    (self._server_session_id,),
+                )
             self._conn.commit()
 
     def record_model_unload(self) -> None:
@@ -526,16 +545,16 @@ class UsageStatsStore:
                 rows = self._conn.execute(
                     f"SELECT {_BUCKET_COLUMNS} FROM buckets "
                     "WHERE bucket_start >= ? AND bucket_start < ? AND model = ?",
-                    (_hour_bucket(start), _hour_bucket(end) + 3600, model),
+                    (_hour_bucket(start), end, model),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
                     f"SELECT {_BUCKET_COLUMNS} FROM buckets "
                     "WHERE bucket_start >= ? AND bucket_start < ?",
-                    (_hour_bucket(start), _hour_bucket(end) + 3600),
+                    (_hour_bucket(start), end),
                 ).fetchall()
             for row in rows:
-                _add_into(totals, row)
+                _add_into(totals, _effective_busy(row))
         return totals
 
     def period_bounds(self, period: str, now: Optional[float] = None) -> tuple[float, float]:
@@ -648,15 +667,16 @@ class UsageStatsStore:
         end: Optional[float] = None,
     ) -> dict:
         """Totals for a period, plus derived weighted rates and hit rate."""
-        if period == "since_server_start":
-            totals, lo, hi = self._sum_session_records("server", model)
-            totals["busy_seconds"] = self._busy_seconds_in_range(lo, hi, model)
-            totals["period_start"] = lo
-            totals["period_end"] = hi
-            return self._finalize_totals(totals)
-        if period == "since_model_load":
-            totals, lo, hi = self._sum_session_records("model", model)
-            totals["busy_seconds"] = self._busy_seconds_in_range(lo, hi, model)
+        if period in ("since_server_start", "since_model_load"):
+            kind = "server" if period == "since_server_start" else "model"
+            totals, lo, hi = self._sum_session_records(kind, model)
+            # Prefer the persistent busy intervals; keep the union of
+            # request durations computed from session records when no
+            # intervals were tracked (e.g. requests recorded without
+            # begin/end), so the busy figure never silently drops to 0
+            interval_busy = self._busy_seconds_in_range(lo, hi, model)
+            if interval_busy > 0 or totals["busy_seconds"] == 0:
+                totals["busy_seconds"] = interval_busy
             totals["period_start"] = lo
             totals["period_end"] = hi
             return self._finalize_totals(totals)
@@ -664,6 +684,8 @@ class UsageStatsStore:
             lo, hi = start, end
         else:
             lo, hi = self.period_bounds(period)
+        # Historical buckets without busy segments are handled per bucket
+        # inside _sum_buckets via _effective_busy
         totals = self._sum_buckets(lo, hi, model)
         if totals["busy_seconds"] == 0 and totals["prefill_seconds"] + totals["gen_seconds"] > 0:
             # Historical buckets recorded before busy tracking: fall
@@ -768,6 +790,14 @@ class UsageStatsStore:
                 point = points[key]
                 point["cached_total"] = point["cached_vram"] + point["cached_ram"] + point["cached_disk"]
                 point["total_tokens"] = point["input_tokens"] + point["output_tokens"]
+                # Busy time from the persistent busy intervals, clipped
+                # to this interval, so chart costs match the totals.
+                # Without tracked intervals, fall back to the per-request
+                # sum for this interval only (never to a global zero).
+                busy = self._busy_seconds_in_range(key, _series_end(key, granularity), model)
+                point["busy_seconds"] = (
+                    busy if busy > 0 else point["prefill_seconds"] + point["gen_seconds"]
+                )
                 result.append(point)
             return result
         if start is not None and end is not None:
@@ -783,19 +813,19 @@ class UsageStatsStore:
                 rows = self._conn.execute(
                     f"SELECT bucket_start, {_BUCKET_COLUMNS} FROM buckets "
                     "WHERE bucket_start >= ? AND bucket_start < ? AND model = ? ORDER BY bucket_start",
-                    (_hour_bucket(lo), _hour_bucket(hi) + 3600, model),
+                    (_hour_bucket(lo), hi, model),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
                     f"SELECT bucket_start, {_BUCKET_COLUMNS} FROM buckets "
                     "WHERE bucket_start >= ? AND bucket_start < ? ORDER BY bucket_start",
-                    (_hour_bucket(lo), _hour_bucket(hi) + 3600),
+                    (_hour_bucket(lo), hi),
                 ).fetchall()
         points: dict[int, dict] = {}
         for row in rows:
             key = _series_key(row[0], granularity)
             point = points.setdefault(key, {"bucket_start": key, **_empty_totals()})
-            _add_into(point, row[1:])
+            _add_into(point, _effective_busy(row[1:]))
         result = []
         for key in sorted(points):
             point = points[key]
@@ -857,6 +887,7 @@ class UsageStatsStore:
                     "loads": len(sessions),
                     "loaded_seconds": loaded,
                     "inference_seconds": totals["prefill_seconds"] + totals["gen_seconds"],
+                    "busy_seconds": totals.get("busy_seconds", 0.0),
                     "requests": totals["requests"],
                     "failed": totals["failed"],
                     "aborted": totals["aborted"],
@@ -890,6 +921,17 @@ class UsageStatsStore:
             ).fetchone()
         return (float(row[0]) if row else 0.0), now
 
+    def latest_model_session_model(self) -> Optional[str]:
+        """Model of the most recent model load, or None if never loaded."""
+        if not self._require():
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT model FROM model_sessions ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return row[0] if row else None
+
+
     def models_for_period(
         self,
         period: str = "lifetime",
@@ -915,7 +957,7 @@ class UsageStatsStore:
                 r[0]
                 for r in self._conn.execute(
                     "SELECT DISTINCT model FROM buckets WHERE bucket_start >= ? AND bucket_start < ?",
-                    (_hour_bucket(lo), _hour_bucket(hi) + 3600),
+                    (_hour_bucket(lo), hi),
                 ).fetchall()
             ]
 
@@ -945,6 +987,24 @@ def _series_key(epoch: int, granularity: str) -> int:
         fields = (lt.tm_year, 1, 1, 0, 0, 0, 0, 0, -1)
     else:
         fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)
+    return int(time.mktime(fields))
+
+
+def _series_end(key: int, granularity: str) -> int:
+    """Exclusive end of the interval starting at a series key."""
+    lt = time.localtime(key)
+    if granularity == "hour":
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour + 1, 0, 0, 0, 0, -1)
+    elif granularity == "week":
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday + 7, 0, 0, 0, 0, 0, -1)
+    elif granularity == "month":
+        fields = (lt.tm_year, lt.tm_mon + 1, 1, 0, 0, 0, 0, 0, -1)
+    elif granularity == "quarter":
+        fields = (lt.tm_year, lt.tm_mon + 3, 1, 0, 0, 0, 0, 0, -1)
+    elif granularity == "year":
+        fields = (lt.tm_year + 1, 1, 1, 0, 0, 0, 0, 0, -1)
+    else:
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1)
     return int(time.mktime(fields))
 
 
@@ -986,9 +1046,11 @@ def _api_prices(settings, model: Optional[str]) -> Optional[tuple[float, float, 
 def estimate_costs(totals: dict, settings, model: Optional[str] = None) -> dict:
     """Estimated electricity and hypothetical API costs. Estimates only.
 
-    Electricity uses the recorded busy inference time (prefill + generation)
-    at the configured average draw; it is None unless both power_watts and
-    electricity_price_per_kwh are configured. API cost prices uncached
+    Electricity uses the overlap-free busy time (union of active request
+    intervals, per-bucket fallback to the prefill + generation sum for
+    historical buckets) at the configured average draw; it is None
+    unless both power_watts and electricity_price_per_kwh are
+    configured. API cost prices uncached
     input, cached input and output separately, per million tokens, using
     the per-model override when one is configured for ``model``; it is
     None unless a complete price set applies.

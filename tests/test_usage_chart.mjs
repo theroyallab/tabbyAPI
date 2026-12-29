@@ -7,6 +7,7 @@ import {
   drillTarget,
   fmtAxis,
   fmtCount,
+  fmtDuration,
   granularityForSpan,
   intervalCosts,
   intervalLabel,
@@ -125,6 +126,36 @@ test("intervalCosts uses configured prices only", () => {
   assert.ok(Math.abs(c.electricity - 0.105) < 1e-9);
   assert.ok(Math.abs(c.api - 4.8) < 1e-9);
   assert.equal(intervalCosts({}, {}), null);
+});
+
+test("fmtAxis formats metric-specific units", () => {
+  assert.equal(fmtAxis(0.68, "hit_rate"), "68%");
+  assert.equal(fmtAxis(1, "hit_rate"), "100%");
+  assert.equal(fmtAxis(45, "inference_seconds"), "45s");
+  assert.equal(fmtAxis(3725, "inference_seconds"), "1h 02m");
+  assert.equal(fmtAxis(45, "busy_seconds"), "45s");
+  assert.equal(fmtAxis(3725, "busy_seconds"), "1h 02m");
+  assert.equal(fmtAxis(1.38, "electricity"), "1.38");
+  assert.equal(fmtAxis(846.4, "gen_tps"), "846");
+  assert.equal(fmtAxis(68.3, "gen_tps"), "68.3");
+  assert.equal(fmtAxis(100, "requests"), "100");
+});
+
+test("intervalCosts prefers persistent busy_seconds", () => {
+  const settings = {
+    power_watts: 400, electricity_price_per_kwh: 0.30,
+    api_price_input_per_million: 3.0, api_price_cached_per_million: 0.3,
+    api_price_output_per_million: 15.0,
+  };
+  // 17.5h of summed request time but only 4.607h of busy time
+  const c = intervalCosts({ prefill_seconds: 63000, gen_seconds: 0, busy_seconds: 16585.2,
+    uncached: 0, cached_vram: 0, cached_ram: 0, cached_disk: 0, output_tokens: 0 }, settings);
+  // 16585.2s * 0.4kW / 3600 = 1.842 kWh (not the 7.0 kWh request sum)
+  assert.ok(Math.abs(c.kwh - 1.842) < 0.01);
+  assert.ok(Math.abs(c.electricity - 0.55) < 0.01);
+  // Historical points without busy_seconds fall back to the sum
+  const legacy = intervalCosts({ prefill_seconds: 3600, gen_seconds: 0 }, settings);
+  assert.ok(Math.abs(legacy.kwh - 0.4) < 1e-9);
 });
 
 test("interval labels and titles are local-time based", () => {

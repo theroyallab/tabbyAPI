@@ -93,13 +93,30 @@ export function fmtCount(n) {
   return n.toLocaleString();
 }
 
-export function fmtAxis(n) {
+export function fmtAxis(n, metric) {
+  switch (metric) {
+    case "hit_rate": return `${Math.round(n * 100)}%`;
+    case "inference_seconds":
+    case "busy_seconds": return fmtDuration(n);
+    case "electricity":
+    case "api_cost": return n.toFixed(2);
+    case "gen_tps":
+    case "prefill_tps": return n >= 100 ? String(Math.round(n)) : String(Math.round(n * 10) / 10);
+    default: break;
+  }
   if (n >= 1e15) return `${trim(n / 1e15)}Q`;
   if (n >= 1e12) return `${trim(n / 1e12)}T`;
   if (n >= 1e9) return `${trim(n / 1e9)}B`;
   if (n >= 1e6) return `${trim(n / 1e6)}M`;
   if (n >= 1e3) return `${trim(n / 1e3)}k`;
   return `${Math.round(n)}`;
+}
+
+export function fmtDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
 }
 
 function trim(v) {
@@ -167,7 +184,11 @@ export function derivedMetrics(p) {
 export function intervalCosts(p, settings) {
   if (!settings) return null;
   const cached = (p.cached_vram || 0) + (p.cached_ram || 0) + (p.cached_disk || 0);
-  const busy = (p.prefill_seconds || 0) + (p.gen_seconds || 0);
+  // Prefer the persistent busy time (de-duplicated across parallel
+  // requests); fall back to the per-request sum for historical data
+  const busy = p.busy_seconds != null
+    ? p.busy_seconds
+    : (p.prefill_seconds || 0) + (p.gen_seconds || 0);
   const hasElectricity = settings.power_watts != null
     && settings.electricity_price_per_kwh != null;
   const kwh = hasElectricity ? (busy / 3600) * settings.power_watts / 1000 : null;

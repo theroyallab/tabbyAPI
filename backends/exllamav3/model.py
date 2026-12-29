@@ -2735,9 +2735,13 @@ class ExllamaV3Container:
             disk = set()
             disk_cache = getattr(generator, "disk_page_cache", None)
             if disk_cache is not None:
+                # `pages` is a public attribute of DiskPageCache; the
+                # private `_lock` is deliberately not used, so a future
+                # ExLlamaV3 rename cannot break this snapshot. Reading
+                # the dict keys without the lock is safe for statistics:
+                # a concurrent mutation only skews this best-effort split.
                 try:
-                    with disk_cache._lock:
-                        disk = set(disk_cache.pages)
+                    disk = set(disk_cache.pages)
                 except Exception:
                     disk = set()
             return {"vram": vram, "ram": ram, "disk": disk}
@@ -2776,6 +2780,11 @@ class ExllamaV3Container:
         partial = self._job_cached_tokens(job) - (vram + ram + disk)
         if partial > 0:
             vram += partial
+        elif partial < 0:
+            # Counted complete pages exceed the cached-token count
+            # (e.g. a page boundary shifted); trim the VRAM share so
+            # the split never exceeds the cached total
+            vram = max(0, vram + partial)
         return vram, ram, disk
 
     def _record_usage_stats(

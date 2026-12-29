@@ -27,6 +27,23 @@ def main() -> None:
     store = UsageStatsStore(Path(tmp) / "u.sqlite3")
     store.configure(True, Path(tmp) / "u.sqlite3")
     store.start_server()
+    if os.environ.get("USAGE_TEST_EMPTY"):
+        # No records at all: the dashboard must show an empty state
+        # instead of intervals back to the Unix epoch
+        us.usage_stats = store
+        core_router.usage_stats = store
+        core_router.config.statistics = StatisticsConfig(enabled=True)
+        app = FastAPI()
+        app.include_router(core_router.router)
+        app.dependency_overrides[check_api_key] = lambda: None
+        core_router.get_key_permission = lambda request: "admin"
+        mount_ui(app)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        print(f"http://127.0.0.1:{port}", flush=True)
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
+        return
     store.record_model_load("test-model")
     now = time.time()
     # Records spread over every period the dashboard offers: this hour,

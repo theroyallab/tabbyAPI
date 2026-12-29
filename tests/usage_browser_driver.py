@@ -29,6 +29,24 @@ def main(base: str) -> int:
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(f"{base}/ui/status.html")
         page.wait_for_selector("#usage-toggle")
+        if os.environ.get("USAGE_TEST_EMPTY"):
+            # Regression: with no records at all the chart must show an
+            # empty state, not intervals back to the Unix epoch
+            page.click("#usage-toggle")
+            page.wait_for_function(
+                "() => document.querySelector('#usage-range-label').textContent === 'No data yet'"
+            )
+            check(
+                page.eval_on_selector("#usage-chart", "el => el._usageRows.length") == 0,
+                "empty store: no chart rows",
+            )
+            check(
+                all(t in ("0", "–") for t in page.eval_on_selector_all(
+                    ".usage-stat-value", "els => els.map(e => e.textContent)")),
+                "empty store: zero totals",
+            )
+            browser.close()
+            return 0 if not failures else 1
         check(
             page.eval_on_selector("#usage-card", "el => el.parentElement.id") == "live-pane",
             "usage card is inside the live pane",
@@ -183,6 +201,70 @@ def main(base: str) -> int:
             "() => document.querySelector('#usage-today').textContent.includes('today:')"
         )
         check(True, "header still shows today's total regardless of period")
+        # Metric switch: generation speed must switch to single bars
+        # with a T/s axis and no cache legend, and survive period changes
+        page.select_option("#usage-period", "today")
+        page.wait_for_function("() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)")
+        page.select_option("#usage-metric", "gen_tps")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-metric').value === 'gen_tps'"
+        )
+        check(page.eval_on_selector("#usage-legend", "el => el.hidden"),
+              "generation speed hides the cache legend")
+        page.select_option("#usage-period", "week")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-metric').value === 'gen_tps'"
+            " && document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+        )
+        check(True, "metric survives period change")
+        page.select_option("#usage-metric", "tokens")
+        # Every period x every metric must render rows without errors.
+        # Without cost configuration the two cost metrics are hidden
+        # and fall back to tokens, so only check the rest there.
+        metrics = ["tokens", "gen_tps", "prefill_tps", "hit_rate",
+                   "requests", "inference_seconds", "busy_seconds"]
+        if not os.environ.get("USAGE_TEST_NO_COSTS"):
+            metrics += ["electricity", "api_cost"]
+        for period in ["today", "week", "month", "year", "lifetime",
+                       "since_server_start", "since_model_load"]:
+            for metric in metrics:
+                page.select_option("#usage-period", period)
+                page.select_option("#usage-metric", metric)
+                page.wait_for_function(
+                    "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
+                )
+                check(
+                    page.eval_on_selector("#usage-metric", "el => el.value") == metric,
+                    f"{period}/{metric}: metric stays selected",
+                )
+        # Year view must draw visible bars for its week intervals
+        page.select_option("#usage-period", "year")
+        page.select_option("#usage-metric", "tokens")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+        )
+        check(
+            page.eval_on_selector("#usage-chart", "el => el._usageRows.filter(r => r.point).length") >= 2,
+            "year view has multiple week bars with data",
+        )
+        # Regression: rows can exist while no bar is painted (the first
+        # data interval was suppressed as "unrecorded"), so assert on
+        # actual canvas pixels, not only on the row model
+        colored = page.evaluate(
+            """() => {
+                const c = document.querySelector('#usage-chart');
+                const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                let n = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if ((d[i] === 37 && d[i + 1] === 99 && d[i + 2] === 235)
+                        || (d[i] === 124 && d[i + 1] === 58 && d[i + 2] === 237)
+                        || (d[i] === 234 && d[i + 1] === 88 && d[i + 2] === 12)
+                        || (d[i] === 22 && d[i + 1] === 163 && d[i + 2] === 74)) n++;
+                }
+                return n;
+            }"""
+        )
+        check(colored > 0, f"year view paints visible bars ({colored} series pixels)")
         # Drill down needs a coarser view: switch to week (day granularity)
         prev_label = page.eval_on_selector("#usage-range-label", "el => el.textContent")
         page.select_option("#usage-period", "week")

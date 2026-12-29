@@ -57,6 +57,11 @@ class UsageDashboardBrowserTests(unittest.TestCase):
         # still render every period without a server error
         run_dashboard_browser({"USAGE_TEST_NO_COSTS": "1"})
 
+    def test_dashboard_empty_store(self):
+        # Regression: no records at all must show an empty state,
+        # not a chart axis back to the Unix epoch
+        run_dashboard_browser({"USAGE_TEST_EMPTY": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()

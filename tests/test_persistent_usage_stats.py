@@ -96,6 +96,36 @@ class StoreTests(unittest.TestCase):
         custom = self.store.query("custom", start=now - 7200, end=now + 60)
         self.assertEqual(custom["requests"], 1)
 
+    def test_custom_range_end_on_hour_boundary_excludes_next_bucket(self):
+        # Regression: the upper bound used to be _hour_bucket(end) + 3600,
+        # pulling in the bucket starting exactly at `end`
+        boundary = _hour_bucket(time.time())
+        self.record(when=boundary)
+        self.assertEqual(
+            self.store.query("custom", start=boundary - 3600, end=boundary)["requests"], 0
+        )
+        self.assertEqual(
+            self.store.query("custom", start=boundary, end=boundary + 3600)["requests"], 1
+        )
+        self.assertEqual(
+            len(self.store.series("custom", start=boundary - 3600, end=boundary)), 0
+        )
+
+    def test_mixed_historical_and_exact_busy_keeps_both(self):
+        # Regression: the busy fallback fired only when the whole range
+        # had busy_seconds == 0, so historical buckets were lost as soon
+        # as one exact busy segment existed
+        now = time.time()
+        self.record(when=now - 7200, prefill_seconds=10.0, gen_seconds=20.0)
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store.end_request()
+        totals = self.store.query("lifetime")
+        self.assertGreaterEqual(totals["busy_seconds"], 30.0)
+        self.assertLess(totals["busy_seconds"], 30.5)
+        points = self.store.series("lifetime", granularity="hour")
+        self.assertGreaterEqual(sum(p["busy_seconds"] for p in points), 30.0)
+
     def test_series_aggregates_by_granularity(self):
         hour_start = int(time.time() // 3600) * 3600
         self.record(when=hour_start - 3600 + 60)
@@ -134,6 +164,62 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.query("since_model_load")["requests"], 0)
         # The previous model's latest session is still queryable by filter
         self.assertEqual(self.store.query("since_model_load", "m1")["requests"], 2)
+
+    def test_since_server_start_survives_model_reloads(self):
+        # Regression: model loads used to prune session_records of
+        # earlier model sessions, emptying "since server start"
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.record(model="m1", input_tokens=100)
+        self.store.record_model_unload()
+        self.store.record_model_load("m1")
+        self.record(model="m1", input_tokens=200)
+        self.store.record_model_load("m2")
+        self.record(model="m2", input_tokens=300)
+        totals = self.store.query("since_server_start")
+        self.assertEqual(totals["requests"], 3)
+        self.assertEqual(totals["input_tokens"], 600)
+        self.assertEqual(
+            self.store.query("since_server_start", "m1")["input_tokens"], 300
+        )
+        # Series and model breakdown see the same history
+        self.assertEqual(
+            sum(p["input_tokens"] for p in self.store.series("since_server_start")),
+            600,
+        )
+        rows = {m["model"]: m for m in self.store.models_in_period("since_server_start")}
+        self.assertEqual(rows["m1"]["requests"], 2)
+        self.assertEqual(rows["m2"]["requests"], 1)
+
+    def test_model_summary_separates_inference_sum_from_busy_union(self):
+        # Parallel requests: inference_seconds sums both, busy_seconds
+        # counts the overlap once (regression: the two were conflated)
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store.end_request()
+        self.store.end_request()
+        self.record(model="m1", prefill_seconds=5.0, gen_seconds=5.0)
+        self.record(model="m1", prefill_seconds=5.0, gen_seconds=5.0)
+        row = {m["model"]: m for m in self.store.models_in_period("lifetime")}["m1"]
+        self.assertEqual(row["inference_seconds"], 20.0)
+        self.assertLess(row["busy_seconds"], 1.0)
+        self.assertLessEqual(row["busy_seconds"], row["inference_seconds"])
+
+    def test_since_server_start_resets_on_real_server_restart(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        self.assertEqual(self.store.query("since_server_start")["requests"], 1)
+        # A real process restart starts a fresh server session
+        self.store.start_server()
+        self.assertEqual(self.store.query("since_server_start")["requests"], 0)
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        self.assertEqual(self.store.query("since_server_start")["requests"], 1)
+        # Lifetime history is preserved across restarts
+        self.assertEqual(self.store.query("lifetime")["requests"], 2)
 
     def test_models_in_period_filters_tokens_and_clips_sessions(self):
         now = time.time()
