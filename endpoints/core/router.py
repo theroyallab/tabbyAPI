@@ -436,7 +436,7 @@ async def usage_statistics(
         raise HTTPException(400, f"Unknown period: {period}")
     if period == "custom" and (start is None or end is None or end <= start):
         raise HTTPException(400, "Custom periods need start and end in epoch seconds")
-    if granularity not in (None, "hour", "day", "week", "month"):
+    if granularity not in (None, "hour", "day", "week", "month", "quarter", "year"):
         raise HTTPException(400, f"Unknown granularity: {granularity}")
 
     totals = usage_stats.query(period, model, start, end)
@@ -461,9 +461,29 @@ async def usage_statistics(
     return UsageStatsResponse(
         totals=UsageTotals(**totals),
         series=[UsageSeriesPoint(**point) for point in series],
+        granularity=granularity or _default_granularity(period),
+        cost_settings={
+            "power_watts": stats_cfg.power_watts,
+            "electricity_price_per_kwh": stats_cfg.electricity_price_per_kwh,
+            "api_price_input_per_million": stats_cfg.api_price_input_per_million,
+            "api_price_cached_per_million": stats_cfg.api_price_cached_per_million,
+            "api_price_output_per_million": stats_cfg.api_price_output_per_million,
+            "api_prices": {
+                name: {
+                    "input_per_million": entry.input_per_million,
+                    "cached_per_million": entry.cached_per_million,
+                    "output_per_million": entry.output_per_million,
+                }
+                for name, entry in (stats_cfg.api_prices or {}).items()
+            },
+        },
         models=usage_stats.models(),
         first_record=usage_stats.first_record(),
     )
+
+
+def _default_granularity(period: str) -> str:
+    return {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(period, "day")
 
 
 @router.get("/v1/status/jobs/{request_id}", dependencies=[Depends(check_admin_key)])

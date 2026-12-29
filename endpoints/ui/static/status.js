@@ -20,6 +20,18 @@ import {
   sseData,
   takeKeyFromLink,
 } from "./shared.js";
+import {
+  derivedMetrics,
+  drillTarget,
+  fmtAxis,
+  granularityForSpan,
+  intervalCosts,
+  intervalLabel,
+  intervalSequence,
+  intervalTitle,
+  niceTicks,
+  thinStride,
+} from "./usage_chart.js";
 
 const POLL_INTERVAL = 500;
 const HIDDEN_POLL_INTERVAL = 5000;
@@ -68,6 +80,12 @@ const state = {
   usagePeriod: "lifetime",
   usageModel: "",
   usageCustom: null,
+  // Chart view: {kind: "period"|"custom"|"drill", period, start, end,
+  // granularity, metric, hidden: Set of token series, back: []}
+  usageView: null,
+  // Collapsible card state, persisted in local storage; default collapsed
+  usageExpanded: load("usage-expanded", false),
+  usageTodayFetchedAt: 0,
 };
 
 // Shared with the chat client, which used to load models itself
@@ -1233,7 +1251,8 @@ async function poll() {
       // A server that stopped keeping request text (restarted with the option off)
       if (state.inspect && data.job_text === false) closeInspector();
       renderLive();
-      fetchUsage();
+      if (state.usageExpanded) fetchUsage();
+      else fetchUsageCollapsed();
       if (state.inspect) await pollInspect();
     } catch (e) {
       setPollState(false, e.message);
@@ -1454,25 +1473,88 @@ function usageStat(label, value, title) {
     el("div", { class: "usage-stat-label" }, label));
 }
 
-async function fetchUsage() {
+function usageViewParams() {
+  const view = state.usageView;
+  const params = new URLSearchParams();
+  if (view.kind === "custom" || view.kind === "drill") {
+    params.set("period", "custom");
+    params.set("start", String(Math.floor(view.start / 1000)));
+    params.set("end", String(Math.floor(view.end / 1000)));
+    if (view.granularity) params.set("granularity", view.granularity);
+  } else {
+    params.set("period", view.period);
+    if (view.granularity) params.set("granularity", view.granularity);
+  }
+  if (state.usageModel) params.set("model", state.usageModel);
+  return params;
+}
+
+function usageBaseView() {
+  if (state.usageCustom) {
+    return {
+      kind: "custom",
+      start: new Date(state.usageCustom.start).getTime(),
+      end: new Date(state.usageCustom.end).getTime(),
+      granularity: granularityForSpan(new Date(state.usageCustom.end) - new Date(state.usageCustom.start)),
+      metric: "tokens",
+      hidden: new Set(),
+      back: [],
+    };
+  }
+  return { kind: "period", period: state.usagePeriod, granularity: null, metric: "tokens", hidden: new Set(), back: [] };
+}
+
+async function fetchUsage(force = false) {
   const now = performance.now();
-  if (now - state.usageFetchedAt < 5000) return;
+  if (!force && now - state.usageFetchedAt < 5000) return;
   state.usageFetchedAt = now;
-  if (!state.permission) return;
+  if (!state.permission || !state.usageExpanded) return;
+  if (!state.usageView) state.usageView = usageBaseView();
   try {
-    const params = new URLSearchParams();
-    if (state.usageCustom) {
-      params.set("period", "custom");
-      params.set("start", String(Math.floor(new Date(state.usageCustom.start).getTime() / 1000)));
-      params.set("end", String(Math.floor(new Date(state.usageCustom.end).getTime() / 1000)));
-    } else {
-      params.set("period", state.usagePeriod);
-    }
-    if (state.usageModel) params.set("model", state.usageModel);
-    state.usage = await (await api(`/v1/usage-stats?${params}`)).json();
+    state.usage = await (await api(`/v1/usage-stats?${usageViewParams()}`)).json();
     renderUsage();
   } catch (e) {
     // Keep the last good data; the poll loop retries
+  }
+}
+
+function usageResetView() {
+  state.usageView = usageBaseView();
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function setUsageExpanded(expanded) {
+  state.usageExpanded = expanded;
+  save("usage-expanded", expanded);
+  $("usage-body").hidden = !expanded;
+  $("usage-toggle").setAttribute("aria-expanded", String(expanded));
+  $("usage-chevron").textContent = expanded ? "▾" : "▸";
+  if (expanded) {
+    state.usageFetchedAt = 0;
+    fetchUsage(true);
+  } else {
+    state.usageTodayFetchedAt = 0;
+    fetchUsageCollapsed();
+  }
+}
+
+async function fetchUsageCollapsed() {
+  const now = performance.now();
+  if (now - state.usageTodayFetchedAt < 30000 || state.usageExpanded) return;
+  state.usageTodayFetchedAt = now;
+  if (!state.permission) return;
+  try {
+    const params = new URLSearchParams({ period: "today" });
+    if (state.usageModel) params.set("model", state.usageModel);
+    const data = await (await api(`/v1/usage-stats?${params}`)).json();
+    if (!data.totals?.enabled) {
+      $("usage-today").textContent = "disabled in config.yml";
+      return;
+    }
+    $("usage-today").textContent = `today: ${fmtCount(data.totals.total_tokens)} tokens`;
+  } catch (e) {
+    // Keep the last summary; the poll loop retries
   }
 }
 
@@ -1520,7 +1602,7 @@ function renderUsage() {
     costs.push(`Hypothetical API cost: ${t.api_cost.toFixed(2)} at the configured prices`);
   }
   note.textContent = costs.length ? costs.join(" · ") + " — estimates only." : "";
-  drawUsageChart(data.series || []);
+  renderUsageChart(data);
   modelsBox.replaceChildren(
     ...(data.models || []).map((m) =>
       el("div", { class: "usage-model-row" },
@@ -1545,12 +1627,115 @@ function renderUsage() {
   }
 }
 
-function drawUsageChart(series) {
+const USAGE_SERIES = [
+  { key: "cached_vram", label: "Cached VRAM", color: "#2563eb" },
+  { key: "cached_ram", label: "Cached RAM", color: "#7c3aed" },
+  { key: "cached_disk", label: "Cached SSD", color: "#9ca3af" },
+  { key: "uncached", label: "Uncached input", color: "#ea580c" },
+  { key: "output_tokens", label: "Output", color: "#16a34a" },
+];
+
+function usageCostSettings(data) {
+  const cs = data.cost_settings || {};
+  const override = state.usageModel ? cs.api_prices?.[state.usageModel] : null;
+  return {
+    power_watts: cs.power_watts,
+    electricity_price_per_kwh: cs.electricity_price_per_kwh,
+    api_price_input_per_million: override?.input_per_million ?? cs.api_price_input_per_million,
+    api_price_cached_per_million: override?.cached_per_million ?? cs.api_price_cached_per_million,
+    api_price_output_per_million: override?.output_per_million ?? cs.api_price_output_per_million,
+  };
+}
+
+function usageMetricValue(p, metric, settings) {
+  const d = derivedMetrics(p);
+  switch (metric) {
+    case "tokens": return p.total_tokens || 0;
+    case "gen_tps": return d.genTps ?? 0;
+    case "prefill_tps": return d.prefillTps ?? 0;
+    case "hit_rate": return d.hitRate ?? 0;
+    case "requests": return d.requests;
+    case "inference_seconds": return d.inferenceSeconds;
+    case "electricity": return intervalCosts(p, settings)?.electricity ?? 0;
+    case "api_cost": return intervalCosts(p, settings)?.api ?? 0;
+    default: return 0;
+  }
+}
+
+function renderUsageChart(data) {
   const canvas = $("usage-chart");
-  if (!canvas || !series.length) {
-    $("usage-chart-now").textContent = "";
+  const view = state.usageView;
+  if (!canvas || !view) return;
+  if (view.kind === "period" && view.period === "lifetime" && !view.granularity && data.first_record) {
+    // Dynamic lifetime resolution from the recorded span
+    view.granularity = granularityForSpan(Date.now() - data.first_record * 1000);
+    state.usageFetchedAt = 0;
+    fetchUsage(true);
     return;
   }
+  const granularity = data.granularity || view.granularity || "day";
+  const metric = view.metric || "tokens";
+  const settings = usageCostSettings(data);
+  const byStart = new Map((data.series || []).map((p) => [p.bucket_start, p]));
+  const nowSec = Math.floor(Date.now() / 1000);
+  let intervals;
+  if (view.kind === "period") {
+    const t = data.totals;
+    intervals = intervalSequence(Math.floor(t.period_start), Math.floor(t.period_end), granularity);
+  } else {
+    intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
+  }
+  const firstRecord = data.first_record;
+  const rows = intervals.map((iv) => ({
+    ...iv,
+    point: byStart.get(iv.start) || null,
+    future: iv.start >= nowSec,
+    unrecorded: firstRecord !== null && firstRecord !== undefined && iv.start + 1 < firstRecord,
+  }));
+  // Legend (token view only)
+  const legend = $("usage-legend");
+  if (metric === "tokens") {
+    legend.hidden = false;
+    legend.replaceChildren(
+      ...USAGE_SERIES.map((s) =>
+        el("button", {
+          type: "button",
+          class: "usage-legend-item" + (view.hidden.has(s.key) ? " off" : ""),
+          title: view.hidden.has(s.key) ? `Show ${s.label}` : `Hide ${s.label}`,
+          onclick: () => {
+            if (view.hidden.has(s.key)) view.hidden.delete(s.key);
+            else view.hidden.add(s.key);
+            renderUsageChart(data);
+          },
+        },
+          el("span", { class: "usage-legend-swatch", style: `background:${s.color}` }),
+          s.label,
+        ),
+      ),
+    );
+  } else {
+    legend.hidden = true;
+  }
+  // Range label and breadcrumb
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  $("usage-range-label").textContent = first && last
+    ? `${intervalTitle(first.start, granularity)}${first.start !== last.start ? ` – ${intervalTitle(last.start, granularity)}` : ""}`
+    : "";
+  const crumb = $("usage-breadcrumb");
+  if (view.back.length) {
+    crumb.hidden = false;
+    crumb.replaceChildren(
+      el("button", { type: "button", class: "link-button", onclick: usageChartBack }, "← Back"),
+      el("span", { class: "muted" }, ` · ${view.back.length} level${view.back.length === 1 ? "" : "s"} back`),
+    );
+  } else {
+    crumb.hidden = true;
+  }
+  drawUsageBars(canvas, rows, granularity, metric, settings, view, data);
+}
+
+function drawUsageBars(canvas, rows, granularity, metric, settings, view, data) {
   const dpr = window.devicePixelRatio || 1;
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -1562,29 +1747,254 @@ function drawUsageChart(series) {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  const pad = { left: 44, right: 6, top: 6, bottom: 4 };
+  const pad = { left: 52, right: 10, top: 10, bottom: 26 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
-  const peak = Math.max(1, ...series.map((p) => p.total_tokens));
-  const y = (v) => pad.top + plotH * (1 - v / peak);
-  ctx.font = `10px ${cssVar("--sans", "sans-serif")}`;
-  ctx.fillStyle = cssVar("--fg-muted", "#888");
-  ctx.fillText(fmtCount(peak), 4, pad.top + 8);
-  ctx.fillText("0", 4, pad.top + plotH);
-  ctx.strokeStyle = cssVar("--border", "rgba(0,0,0,0.1)");
-  ctx.beginPath();
-  ctx.moveTo(pad.left, pad.top + plotH);
-  ctx.lineTo(pad.left + plotW, pad.top + plotH);
-  ctx.stroke();
-  const slot = plotW / series.length;
-  const barW = Math.max(1, slot * 0.7);
-  ctx.fillStyle = cssVar("--accent", "#c2410c");
-  for (const [i, p] of series.entries()) {
-    const x = pad.left + i * slot + (slot - barW) / 2;
-    ctx.fillRect(x, y(p.total_tokens), barW, pad.top + plotH - y(p.total_tokens));
+  const slot = rows.length ? plotW / rows.length : plotW;
+  const barW = Math.min(36, Math.max(2, slot * 0.72));
+  const values = rows.map((r) => (r.point ? usageMetricValue(r.point, metric, settings) : 0));
+  const peak = Math.max(1, ...values);
+  const { ticks, top } = niceTicks(peak, 4);
+  const y = (v) => pad.top + plotH * (1 - v / top);
+  const fg = cssVar("--fg", "#111");
+  const muted = cssVar("--fg-muted", "#888");
+  const border = cssVar("--border", "rgba(0,0,0,0.12)");
+  ctx.font = `11px ${cssVar("--sans", "sans-serif")}`;
+  for (const tick of ticks) {
+    const yy = y(tick);
+    ctx.strokeStyle = border;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, yy);
+    ctx.lineTo(pad.left + plotW, yy);
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.textAlign = "right";
+    ctx.fillText(fmtAxis(tick), pad.left - 6, yy + 4);
   }
-  const last = series[series.length - 1];
-  $("usage-chart-now").textContent = `latest ${fmtCount(last.total_tokens)} tokens`;
+  ctx.textAlign = "center";
+  const stride = thinStride(rows.length, Math.max(4, Math.floor(plotW / 56)));
+  rows.forEach((row, i) => {
+    const x = pad.left + i * slot + (slot - barW) / 2;
+    const base = pad.top + plotH;
+    if (row.future) {
+      ctx.strokeStyle = muted;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(x, y(0), barW, 1);
+      ctx.setLineDash([]);
+    } else if (row.unrecorded) {
+      ctx.fillStyle = muted;
+      ctx.globalAlpha = 0.18;
+      ctx.fillRect(x, base - 3, barW, 3);
+      ctx.globalAlpha = 1;
+    } else if (!row.point) {
+      ctx.strokeStyle = border;
+      ctx.strokeRect(x, base - 3, barW, 3);
+    } else if (metric === "tokens") {
+      let cursor = base;
+      for (const s of USAGE_SERIES) {
+        if (view.hidden.has(s.key)) continue;
+        const h = (row.point[s.key] || 0) / top * plotH;
+        if (h <= 0) continue;
+        const topEdge = cursor - h;
+        ctx.fillStyle = s.color;
+        if (s === USAGE_SERIES[USAGE_SERIES.length - 1] || USAGE_SERIES.slice(USAGE_SERIES.indexOf(s) + 1).every((later) => view.hidden.has(later.key) || !(row.point[later.key] || 0))) {
+          roundBarTop(ctx, x, topEdge, barW, h, Math.min(4, barW / 2));
+        } else {
+          ctx.fillRect(x, topEdge, barW, h);
+        }
+        cursor = topEdge;
+      }
+    } else {
+      const v = usageMetricValue(row.point, metric, settings);
+      ctx.fillStyle = cssVar("--accent", "#c2410c");
+      roundBarTop(ctx, x, y(v), barW, base - y(v), Math.min(4, barW / 2));
+    }
+    if (i % stride === 0) {
+      ctx.fillStyle = muted;
+      ctx.fillText(intervalLabel(row.start, granularity), x + barW / 2, base + 16);
+    }
+  });
+  canvas._usageRows = rows;
+  canvas._usageGeometry = { pad, slot, barW, granularity, metric, settings, view, data };
+}
+
+function roundBarTop(ctx, x, top, w, h, r) {
+  if (h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x, top + h);
+  ctx.lineTo(x, top + r);
+  ctx.arcTo(x, top, x + r, top, r);
+  ctx.lineTo(x + w - r, top);
+  ctx.arcTo(x + w, top, x + w, top + r, r);
+  ctx.lineTo(x + w, top + h);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function usageChartBack() {
+  const view = state.usageView;
+  const prev = view.back.pop();
+  if (!prev) return;
+  state.usageView = prev;
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function usageDrill(row) {
+  const view = state.usageView;
+  const finer = drillTarget(view.granularity || "day");
+  if (!finer) return;
+  const parent = { ...view, back: [...view.back, view] };
+  state.usageView = {
+    kind: "drill",
+    start: row.start * 1000,
+    end: row.end * 1000,
+    granularity: finer,
+    metric: view.metric,
+    hidden: view.hidden,
+    back: parent.back,
+  };
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function usageShowTooltip(canvas, row, event) {
+  const tip = $("usage-tooltip");
+  const geo = canvas._usageGeometry;
+  if (!row || !row.point) {
+    tip.hidden = true;
+    return;
+  }
+  const p = row.point;
+  const d = derivedMetrics(p);
+  const costs = intervalCosts(p, geo.settings);
+  const fmt = (n) => n.toLocaleString();
+  const rows = [
+    ["Total tokens", fmt(p.total_tokens || 0)],
+    ["Input", fmt(p.input_tokens || 0)],
+    ["Cached VRAM", fmt(p.cached_vram || 0)],
+    ["Cached RAM", fmt(p.cached_ram || 0)],
+    ["Cached SSD", fmt(p.cached_disk || 0)],
+    ["Uncached", fmt(p.uncached || 0)],
+    ["Output", fmt(p.output_tokens || 0)],
+    ["Recomputed", fmt(p.recomputed_prefill || 0)],
+    ["Cache hit rate", d.hitRate === null ? "–" : `${Math.round(d.hitRate * 100)}%`],
+    ["Requests", `${fmt(p.requests || 0)} completed · ${fmt(p.failed || 0)} failed · ${fmt(p.aborted || 0)} aborted`],
+    ["Prefill", d.prefillTps === null ? "–" : `${fmtRate(d.prefillTps)} T/s`],
+    ["Generation", d.genTps === null ? "–" : `${fmtRate(d.genTps)} T/s`],
+  ];
+  if (costs) {
+    rows.push(["Electricity (est.)", `${costs.electricity.toFixed(2)} (${costs.kwh.toFixed(3)} kWh)`]);
+    rows.push(["API cost (est.)", costs.api.toFixed(2)]);
+  }
+  tip.replaceChildren(
+    el("div", { class: "usage-tooltip-title" }, intervalTitle(row.start, geo.granularity)),
+    el("dl", { class: "usage-tooltip-rows" },
+      ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+  );
+  tip.hidden = false;
+  const card = canvas.closest(".card");
+  const cardRect = card.getBoundingClientRect();
+  const canvasRect = canvas.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  let left = canvasRect.left - cardRect.left + (event?.clientX ? event.clientX - cardRect.left : canvasRect.width / 2);
+  let top = canvasRect.top - cardRect.top - tipRect.height - 8;
+  left = Math.max(4, Math.min(left - tipRect.width / 2, cardRect.width - tipRect.width - 4));
+  top = Math.max(4, top);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function usageCanvasEvent(event) {
+  const canvas = $("usage-chart");
+  const geo = canvas._usageGeometry;
+  if (!geo || !canvas._usageRows) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX ?? event.touches?.[0]?.clientX ?? 0) - rect.left;
+  const y = (event.clientY ?? event.touches?.[0]?.clientY ?? 0) - rect.top;
+  const index = Math.floor((x - geo.pad.left) / geo.slot);
+  const row = canvas._usageRows[index];
+  if (!row || y < geo.pad.top || y > geo.pad.top + (canvas.clientHeight - geo.pad.top - geo.pad.bottom)) {
+    $("usage-tooltip").hidden = true;
+    return;
+  }
+  usageShowTooltip(canvas, row, event);
+}
+
+function usageCanvasClick(event) {
+  const canvas = $("usage-chart");
+  const geo = canvas._usageGeometry;
+  if (!geo || !canvas._usageRows) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX ?? event.touches?.[0]?.clientX ?? 0) - rect.left;
+  const index = Math.floor((x - geo.pad.left) / geo.slot);
+  const row = canvas._usageRows[index];
+  if (row && row.point) usageDrill(row);
+}
+
+function bindUsageControls() {
+  $("usage-toggle").addEventListener("click", () => setUsageExpanded(!state.usageExpanded));
+  $("usage-body").hidden = !state.usageExpanded;
+  $("usage-toggle").setAttribute("aria-expanded", String(state.usageExpanded));
+  $("usage-chevron").textContent = state.usageExpanded ? "▾" : "▸";
+  $("usage-period").addEventListener("change", (e) => {
+    state.usagePeriod = e.target.value;
+    state.usageCustom = null;
+    usageResetView();
+  });
+  $("usage-model").addEventListener("change", (e) => {
+    state.usageModel = e.target.value;
+    usageResetView();
+  });
+  $("usage-custom-btn").addEventListener("click", () => {
+    const start = $("usage-start").value;
+    const end = $("usage-end").value;
+    if (!start || !end || new Date(end) <= new Date(start)) {
+      alert("Pick a start before the end for a custom range.");
+      return;
+    }
+    state.usageCustom = { start, end };
+    usageResetView();
+  });
+  $("usage-metric").addEventListener("change", (e) => {
+    if (state.usageView) state.usageView.metric = e.target.value;
+    if (state.usage) renderUsageChart(state.usage);
+  });
+  $("usage-prev").addEventListener("click", () => usageShift(-1));
+  $("usage-next").addEventListener("click", () => usageShift(1));
+  $("usage-now").addEventListener("click", () => {
+    state.usageCustom = null;
+    usageResetView();
+  });
+  const canvas = $("usage-chart");
+  canvas.addEventListener("mousemove", (e) => usageCanvasEvent(e));
+  canvas.addEventListener("touchstart", (e) => usageCanvasEvent(e), { passive: true });
+  canvas.addEventListener("mouseleave", () => { $("usage-tooltip").hidden = true; });
+  canvas.addEventListener("click", usageCanvasClick);
+}
+
+function usageShift(direction) {
+  const view = state.usageView;
+  if (view.kind === "period" && state.usage?.totals) {
+    // Previous/next instance of the same period (previous day, week, …)
+    const start = state.usage.totals.period_start * 1000;
+    const end = state.usage.totals.period_end * 1000;
+    const span = end - start;
+    state.usageView = {
+      kind: "custom",
+      start: start + direction * span,
+      end: end + direction * span,
+      granularity: state.usage.granularity || view.granularity || "day",
+      metric: view.metric,
+      hidden: view.hidden,
+      back: view.back,
+    };
+  } else {
+    const span = view.end - view.start;
+    state.usageView = { ...view, start: view.start + direction * span, end: view.end + direction * span };
+  }
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
 }
 
 function jobProgress(job) {
@@ -1947,31 +2357,6 @@ function bindEvents() {
   });
   window.addEventListener("resize", renderCharts);
   document.addEventListener("visibilitychange", () => !document.hidden && poll());
-}
-
-function bindUsageControls() {
-  $("usage-period").addEventListener("change", (e) => {
-    state.usagePeriod = e.target.value;
-    state.usageCustom = null;
-    state.usageFetchedAt = 0;
-    fetchUsage();
-  });
-  $("usage-model").addEventListener("change", (e) => {
-    state.usageModel = e.target.value;
-    state.usageFetchedAt = 0;
-    fetchUsage();
-  });
-  $("usage-custom-btn").addEventListener("click", () => {
-    const start = $("usage-start").value;
-    const end = $("usage-end").value;
-    if (!start || !end || new Date(end) <= new Date(start)) {
-      alert("Pick a start before the end for a custom range.");
-      return;
-    }
-    state.usageCustom = { start, end };
-    state.usageFetchedAt = 0;
-    fetchUsage();
-  });
 }
 
 async function init() {

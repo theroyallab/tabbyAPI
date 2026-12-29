@@ -693,15 +693,24 @@ class UsageStatsStore:
 
 
 def _series_key(epoch: int, granularity: str) -> int:
-    dt = datetime.fromtimestamp(epoch).astimezone()
+    # Local wall-clock fields via time.localtime, then time.mktime re-derives
+    # the UTC offset for the target wall time (DST-safe; datetime.replace
+    # would keep the source offset on fixed-offset local timezones)
+    lt = time.localtime(epoch)
     if granularity == "hour":
-        return int(dt.replace(minute=0, second=0, microsecond=0).timestamp())
-    if granularity == "week":
-        monday = dt - timedelta(days=dt.weekday())
-        return int(monday.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    if granularity == "month":
-        return int(dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-    return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, -1)
+    elif granularity == "week":
+        monday = lt.tm_mday - lt.tm_wday  # tm_wday: Monday=0 .. Sunday=6
+        fields = (lt.tm_year, lt.tm_mon, monday, 0, 0, 0, 0, 0, -1)
+    elif granularity == "month":
+        fields = (lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1)
+    elif granularity == "quarter":
+        fields = (lt.tm_year, ((lt.tm_mon - 1) // 3) * 3 + 1, 1, 0, 0, 0, 0, 0, -1)
+    elif granularity == "year":
+        fields = (lt.tm_year, 1, 1, 0, 0, 0, 0, 0, -1)
+    else:
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)
+    return int(time.mktime(fields))
 
 
 def _api_prices(settings, model: Optional[str]) -> tuple[float, float, float]:

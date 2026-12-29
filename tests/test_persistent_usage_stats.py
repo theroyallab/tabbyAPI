@@ -278,6 +278,18 @@ class SessionExactTests(unittest.TestCase):
         self.assertEqual(totals["cached_total"] + totals["uncached"], totals["input_tokens"])
         self.assertEqual(self.store.query("lifetime")["recomputed_prefill"], 300)
 
+    def test_quarter_and_year_granularity(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.record_request("m1", "completed", 100, 50, 0, 0, 10, 0.1, 0.2, when=1736899200.0)  # 2025-01-15 UTC
+        self.store.record_request("m1", "completed", 200, 100, 0, 0, 20, 0.2, 0.4, when=1744886400.0)  # 2025-04-15 UTC
+        quarters = self.store.series("lifetime", granularity="quarter")
+        self.assertEqual(len(quarters), 2)
+        self.assertEqual(sum(p["input_tokens"] for p in quarters), 300)
+        years = self.store.series("lifetime", granularity="year")
+        self.assertEqual(len(years), 1)
+        self.assertEqual(years[0]["input_tokens"], 300)
+
     def test_session_series_excludes_previous_session(self):
         self.store.start_server()
         self.store.record_model_load("m1")

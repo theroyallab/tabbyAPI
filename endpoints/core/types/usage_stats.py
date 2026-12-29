@@ -72,6 +72,16 @@ class UsageSeriesPoint(BaseModel):
 class UsageStatsResponse(BaseModel):
     totals: UsageTotals
     series: List[UsageSeriesPoint] = Field(description="History, aggregated by granularity")
+    granularity: Optional[str] = Field(
+        default=None, description="Granularity the series was aggregated with"
+    )
+    cost_settings: Optional[dict] = Field(
+        default=None,
+        description=(
+            "Cost configuration for client-side interval estimates: global "
+            "prices plus per-model overrides, power draw and electricity price"
+        ),
+    )
     models: List[dict] = Field(description="Per-model lifetime summaries")
     first_record: Optional[float] = Field(
         default=None, description="Epoch seconds of the first recorded bucket"
