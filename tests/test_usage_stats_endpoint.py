@@ -33,7 +33,9 @@ class UsageStatsEndpointTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = UsageStatsStore(Path(self.tmp.name) / "usage.sqlite3")
-        self.store.configure(True, Path(self.tmp.name) / "usage.sqlite3")
+        self.store.configure(
+            True, Path(self.tmp.name) / "usage.sqlite3", flush_interval_seconds=0.0
+        )
         self.store.start_server()
         self.store.record_model_load("m1")
         now = time.time()

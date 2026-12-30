@@ -166,6 +166,25 @@ class UsageStatsStore:
         self._busy_interval_id: Optional[int] = None
         self._checkpoint_thread: Optional[threading.Thread] = None
         self._checkpoint_stop = threading.Event()
+        # RAM write buffer: request records are captured in memory and
+        # flushed to SQLite in one transaction, so the dashboard always
+        # sees live data without paying one commit per request.
+        # Busy-interval writes are executed immediately (same
+        # connection, so reads see them live) but not committed;
+        # _pending_ops remembers them so a failed flush can replay
+        # them after rollback. Only the flush commits.
+        self._pending: list[dict] = []
+        self._pending_ops: list[tuple[str, tuple]] = []
+        # Whether every entry in _pending_ops is already executed in
+        # the current transaction (False after a failed flush rolled
+        # them back; the next write or flush re-executes them)
+        self._ops_applied = True
+        self._flush_interval = 5.0
+        self._flush_max_records = 1000
+        self._flush_thread: Optional[threading.Thread] = None
+        self._flush_stop = threading.Event()
+        self._flush_generation = 0
+        self._flush_error_warned = False
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -201,7 +220,10 @@ class UsageStatsStore:
 
     def close(self) -> None:
         self._checkpoint_stop.set()
+        self._flush_stop.set()
         with self._lock:
+            # Persist everything still buffered before shutting down
+            self._flush_locked()
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -213,17 +235,43 @@ class UsageStatsStore:
     def enabled(self) -> bool:
         return self._enabled
 
-    def configure(self, enabled: bool, db_path: str | Path) -> None:
+    def configure(
+        self,
+        enabled: bool,
+        db_path: str | Path,
+        flush_interval_seconds: float = 5.0,
+        flush_max_records: int = 1000,
+    ) -> None:
         """Apply the statistics section of config.yml. Safe to call repeatedly."""
         with self._lock:
             if self._enabled and not enabled:
                 self.close()
             self._enabled = bool(enabled)
+            # None means "not configured": fall back to the defaults,
+            # not to immediate persistence / disabled count trigger
+            self._flush_interval = (
+                5.0 if flush_interval_seconds is None else max(0.0, float(flush_interval_seconds))
+            )
+            self._flush_max_records = (
+                1000 if flush_max_records is None else max(0, int(flush_max_records))
+            )
             if self.db_path != Path(db_path):
                 self.close()
+                # Buffers still unpersisted after close() belong to
+                # the old database; never replay them into the new one
+                self._pending = []
+                self._pending_ops = []
+                self._ops_applied = True
                 self.db_path = Path(db_path)
             if self._enabled and self._conn is None:
                 self.open()
+            if self._enabled and self._flush_interval > 0:
+                # Retire any previous flush thread via the generation
+                # counter instead of joining it (it needs this lock)
+                self._flush_generation += 1
+                self._flush_stop.set()
+                self._flush_thread = None
+                self._ensure_flush_thread()
 
     def _require(self) -> bool:
         if not self._enabled:
@@ -231,6 +279,224 @@ class UsageStatsStore:
         if self._conn is None:
             return self.open()
         return True
+
+    # -- write buffer ------------------------------------------------------
+
+    def _ensure_flush_thread(self) -> None:
+        if self._flush_thread is not None and self._flush_thread.is_alive():
+            return
+        self._flush_stop.clear()
+        generation = self._flush_generation
+
+        def loop() -> None:
+            while (
+                not self._flush_stop.wait(self._flush_interval)
+                and self._flush_generation == generation
+            ):
+                try:
+                    with self._lock:
+                        if self._conn is not None:
+                            self._flush_locked()
+                except Exception:  # noqa: BLE001 - flushing must not crash
+                    pass
+
+        self._flush_thread = threading.Thread(target=loop, name="usage-stats-flush", daemon=True)
+        self._flush_thread.start()
+
+    def flush(self) -> None:
+        """Persist all buffered records in one transaction.
+
+        Safe to call from any thread; a no-op when the buffer is
+        empty. On failure the records stay buffered and are retried
+        on the next interval or record-limit trigger.
+        """
+        if not self._require():
+            return
+        with self._lock:
+            self._flush_locked()
+
+    def _replay_pending_ops_locked(self, ops: list[tuple[str, tuple]]) -> None:
+        """Re-execute deferred writes rolled back by a failed flush.
+
+        Runs under ``self._lock``. On failure the partial replay is
+        rolled back and ``_ops_applied`` stays False, so the next
+        attempt replays the whole list exactly once. A replayed
+        busy-interval INSERT refreshes ``_busy_interval_id`` from
+        its new row id instead of trusting the rolled-back one.
+        """
+        try:
+            for old_sql, old_params in ops:
+                cursor = self._conn.execute(old_sql, old_params)
+                if old_sql.lstrip().upper().startswith("INSERT INTO BUSY_INTERVALS"):
+                    self._busy_interval_id = cursor.lastrowid
+            self._ops_applied = True
+        except Exception:
+            try:
+                self._conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    def _write_op_locked(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        """Execute a deferred busy-interval write.
+
+        In buffered mode the write is executed immediately (the same
+        connection sees it, so the dashboard stays live) but not
+        committed; it is remembered in ``_pending_ops`` so a failed
+        flush can replay it after rollback. In immediate mode the
+        caller commits right away, as before.
+        """
+        if self._flush_interval > 0 and not self._ops_applied:
+            # Previous ops were rolled back by a failed flush; replay
+            # them before appending, so the list stays fully applied
+            self._replay_pending_ops_locked(self._pending_ops)
+        cursor = self._conn.execute(sql, params)
+        if self._flush_interval > 0:
+            self._pending_ops.append((sql, params))
+        return cursor
+
+    def _maybe_commit(self) -> None:
+        """Commit immediately only in immediate-persistence mode."""
+        if self._flush_interval <= 0 and self._conn is not None:
+            self._conn.commit()
+
+    def _replay_if_needed_locked(self) -> None:
+        """Replay deferred writes rolled back by a failed flush, if any.
+
+        Call before reading persisted state (e.g. checkpointed_until)
+        or before lifecycle writes, so a stale read cannot double-count
+        a segment the replay just re-applied and a failing replay
+        cannot roll back writes that have not been executed yet.
+        A failed replay rolls itself back and leaves ``_ops_applied``
+        False, so the caller proceeds and the ops stay pending.
+        """
+        if self._flush_interval > 0 and not self._ops_applied:
+            try:
+                self._replay_pending_ops_locked(self._pending_ops)
+            except Exception:  # noqa: BLE001 - ops stay pending, retry later
+                pass
+
+    def _commit_locked(self) -> None:
+        """Commit lifecycle changes and mark deferred writes persisted.
+
+        In buffered mode, executed ``_pending_ops`` are now durable;
+        clearing the list prevents a later failed flush from
+        replaying them. Callers replay pending ops first
+        (``_replay_if_needed_locked``), so a still-unapplied list
+        here only means the replay failed: commit the lifecycle
+        writes anyway and keep the ops pending for a later retry.
+        """
+        self._conn.commit()
+        if self._flush_interval > 0 and self._ops_applied:
+            self._pending_ops = []
+
+    def _flush_locked(self) -> None:
+        if (not self._pending and not self._pending_ops) or self._conn is None:
+            return
+        records, self._pending = self._pending, []
+        ops, self._pending_ops = self._pending_ops, []
+        try:
+            if not self._ops_applied:
+                # Ops were rolled back by an earlier failed flush (or
+                # the connection was reopened); execute them now. The
+                # exception handler restores `ops` if this fails.
+                self._pending_ops = []
+                self._replay_pending_ops_locked(ops)
+            for record in records:
+                self._write_record_locked(record)
+            # One commit persists records and deferred writes alike
+            self._conn.commit()
+        except Exception as exc:  # noqa: BLE001 - keep data, retry later
+            # Roll back the partial batch and keep every item, so
+            # nothing is lost or double-counted on the next attempt
+            try:
+                self._conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ops_applied = False
+            self._pending_ops = ops + self._pending_ops
+            self._pending = records + self._pending
+            if not self._flush_error_warned:
+                self._flush_error_warned = True
+                logger.warning(
+                    f"Usage statistics flush failed, keeping {len(records)} "
+                    f"record(s) and {len(ops)} deferred write(s) buffered "
+                    f"for retry: {exc}"
+                )
+            # Bound memory growth under persistent write failure:
+            # drop the oldest items rather than exhaust RAM
+            while len(self._pending) + len(self._pending_ops) > 100_000:
+                if self._pending:
+                    self._pending.pop(0)
+                else:
+                    self._pending_ops.pop(0)
+            if len(self._pending) + len(self._pending_ops) < len(records) + len(ops):
+                logger.warning(
+                    "Usage statistics buffer overflow: dropped oldest item(s) to bound memory"
+                )
+
+    def _write_record_locked(self, record: dict) -> None:
+        bucket = _hour_bucket(record["finished_at"])
+        self._conn.execute(
+            f"INSERT INTO buckets (bucket_start, model, {_BUCKET_COLUMNS}) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(bucket_start, model) DO UPDATE SET "
+            + ", ".join(f"{c} = {c} + excluded.{c}" for c in _BUCKET_COLUMNS.split(", ")),
+            (
+                bucket,
+                record["model"],
+                1 if record["outcome"] == "completed" else 0,
+                1 if record["outcome"] == "failed" else 0,
+                1 if record["outcome"] == "aborted" else 0,
+                record["input_tokens"],
+                record["cached_vram"],
+                record["cached_ram"],
+                record["cached_disk"],
+                record["uncached"],
+                record["output_tokens"],
+                record["recomputed_prefill"],
+                record["prefill_seconds"],
+                record["gen_seconds"],
+                0.0,  # busy_seconds is tracked separately
+            ),
+        )
+        if record["server_session_id"] is not None:
+            self._conn.execute(
+                "INSERT INTO session_records (server_session_id, model_session_id, "
+                "model, finished_at, outcome, input_tokens, cached_vram, cached_ram, "
+                "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                "prefill_seconds, gen_seconds) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record["server_session_id"],
+                    record["model_session_id"],
+                    record["model"],
+                    record["finished_at"],
+                    record["outcome"],
+                    record["input_tokens"],
+                    record["cached_vram"],
+                    record["cached_ram"],
+                    record["cached_disk"],
+                    record["uncached"],
+                    record["output_tokens"],
+                    record["recomputed_prefill"],
+                    record["prefill_seconds"],
+                    record["gen_seconds"],
+                ),
+            )
+
+    def _pending_for(self, start: float, end: float, model: Optional[str]) -> list[dict]:
+        # Match the bucket queries exactly: a record belongs to the
+        # period when its hour bucket lies in [start, end). Using the
+        # exact finished_at here would make pre-flush queries exclude
+        # records that the same query includes once they are flushed
+        # into hourly buckets.
+        return [
+            record
+            for record in self._pending
+            if start <= _hour_bucket(record["finished_at"]) < end
+            and (model is None or record["model"] == model)
+        ]
 
     def _set_meta(self, key: str, value: str) -> None:
         self._conn.execute(
@@ -269,18 +535,22 @@ class UsageStatsStore:
                 self._close_busy_interval(time.time())
 
     def _open_busy_interval(self, now: float) -> None:
-        cursor = self._conn.execute(
+        cursor = self._write_op_locked(
             "INSERT INTO busy_intervals (model, started_at, checkpointed_until) VALUES (?, ?, ?)",
             (self._current_model, now, now),
         )
         self._busy_interval_id = cursor.lastrowid
+        # No commit here: the row is persisted by the next flush or
+        # lifecycle commit. Committing on open would add one commit
+        # per busy burst for no crash-safety benefit (recovery closes
+        # an open interval at its last checkpoint either way).
 
     def _add_busy_segment(self, start: float, end: float, model: Optional[str]) -> None:
         """Add [start, end] to busy_seconds, split at hour boundaries."""
         cursor = start
         while cursor < end:
             nxt = min(end, (int(cursor // 3600) + 1) * 3600)
-            self._conn.execute(
+            self._write_op_locked(
                 "INSERT INTO buckets (bucket_start, model, busy_seconds) "
                 "VALUES (?, ?, ?) "
                 "ON CONFLICT(bucket_start, model) DO UPDATE SET "
@@ -292,27 +562,33 @@ class UsageStatsStore:
     def _checkpoint_open_interval(self, now: float) -> None:
         if self._busy_interval_id is None:
             return
+        # Replay rolled-back ops before reading checkpointed_until,
+        # so the segment just re-applied is not counted twice
+        self._replay_if_needed_locked()
         row = self._conn.execute(
             "SELECT model, checkpointed_until FROM busy_intervals WHERE id = ?",
             (self._busy_interval_id,),
         ).fetchone()
         if row and now > row[1]:
             self._add_busy_segment(row[1], now, row[0])
-            self._conn.execute(
+            self._write_op_locked(
                 "UPDATE busy_intervals SET checkpointed_until = ? WHERE id = ?",
                 (now, self._busy_interval_id),
             )
-            self._conn.commit()
+            self._maybe_commit()
 
     def _close_busy_interval(self, now: float) -> None:
         if self._busy_interval_id is None:
             return
+        # Checkpoint and close in one transaction: the checkpoint
+        # reads the latest checkpointed_until on this connection, so
+        # deferring its commit cannot double-count the final segment
         self._checkpoint_open_interval(now)
-        self._conn.execute(
+        self._write_op_locked(
             "UPDATE busy_intervals SET ended_at = ? WHERE id = ?",
             (now, self._busy_interval_id),
         )
-        self._conn.commit()
+        self._maybe_commit()
         self._busy_interval_id = None
 
     def _ensure_checkpoint_thread(self) -> None:
@@ -369,6 +645,9 @@ class UsageStatsStore:
         if not self._require():
             return
         with self._lock:
+            # Replay rolled-back ops before any lifecycle write, so a
+            # failing replay cannot roll back this session insert
+            self._replay_if_needed_locked()
             now = time.time()
             # Recover from a previous process: close any interval left
             # open by a crash at its last checkpoint, discarding at most
@@ -385,6 +664,11 @@ class UsageStatsStore:
                     (row[2], row[0]),
                 )
                 self._busy_interval_id = None
+            # Close model sessions left open by a crash, so no
+            # session stays open forever after a restart
+            self._conn.execute(
+                "UPDATE model_sessions SET ended_at = ? WHERE ended_at IS NULL", (now,)
+            )
             self._active_requests = 0
             self._set_meta("server_start", repr(now))
             self._conn.execute(
@@ -396,12 +680,13 @@ class UsageStatsStore:
             self._server_session_id = cursor.lastrowid
             self._model_session_id = None
             self._conn.execute("DELETE FROM session_records")
-            self._conn.commit()
+            self._commit_locked()
 
     def record_model_load(self, model: str) -> None:
         if not self._require() or not model:
             return
         with self._lock:
+            self._replay_if_needed_locked()
             now = time.time()
             # Attribute busy time to the newly loaded model
             if self._busy_interval_id is not None:
@@ -432,12 +717,13 @@ class UsageStatsStore:
                     "(SELECT MAX(id) FROM model_sessions GROUP BY model)",
                     (self._server_session_id,),
                 )
-            self._conn.commit()
+            self._commit_locked()
 
     def record_model_unload(self) -> None:
         if not self._require():
             return
         with self._lock:
+            self._replay_if_needed_locked()
             if self._busy_interval_id is not None:
                 self._close_busy_interval(time.time())
             self._current_model = None
@@ -451,7 +737,7 @@ class UsageStatsStore:
                     "UPDATE model_sessions SET ended_at = ? WHERE id = ?",
                     (time.time(), row[0]),
                 )
-                self._conn.commit()
+                self._commit_locked()
             self._model_session_id = None
 
     # -- request recording ---------------------------------------------------
@@ -477,58 +763,48 @@ class UsageStatsStore:
         if input_tokens < 0 or output_tokens < 0:
             return
         with self._lock:
-            finished_at = when if when is not None else time.time()
-            bucket = _hour_bucket(finished_at)
-            self._conn.execute(
-                f"INSERT INTO buckets (bucket_start, model, {_BUCKET_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(bucket_start, model) DO UPDATE SET "
-                + ", ".join(f"{c} = {c} + excluded.{c}" for c in _BUCKET_COLUMNS.split(", ")),
-                (
-                    bucket,
-                    model or "unknown",
-                    1 if outcome == "completed" else 0,
-                    1 if outcome == "failed" else 0,
-                    1 if outcome == "aborted" else 0,
-                    int(input_tokens),
-                    int(cached_vram),
-                    int(cached_ram),
-                    int(cached_disk),
-                    max(0, int(input_tokens) - cached_total),
-                    int(output_tokens),
-                    int(recomputed_prefill or 0),
-                    float(prefill_seconds or 0.0),
-                    float(gen_seconds or 0.0),
-                    0.0,  # busy_seconds is tracked separately
-                ),
-            )
-            # Exact per-request record for the current sessions only;
-            # pruned on the next server start or model load
-            if self._server_session_id is not None:
-                self._conn.execute(
-                    "INSERT INTO session_records (server_session_id, model_session_id, "
-                    "model, finished_at, outcome, input_tokens, cached_vram, cached_ram, "
-                    "cached_disk, uncached, output_tokens, recomputed_prefill, "
-                    "prefill_seconds, gen_seconds) VALUES "
-                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        self._server_session_id,
-                        self._model_session_id,
-                        model or "unknown",
-                        finished_at,
-                        outcome,
-                        int(input_tokens),
-                        int(cached_vram),
-                        int(cached_ram),
-                        int(cached_disk),
-                        max(0, int(input_tokens) - cached_total),
-                        int(output_tokens),
-                        int(recomputed_prefill or 0),
-                        float(prefill_seconds or 0.0),
-                        float(gen_seconds or 0.0),
-                    ),
-                )
-            self._conn.commit()
+            record = {
+                "model": model or "unknown",
+                "finished_at": when if when is not None else time.time(),
+                "outcome": outcome,
+                "input_tokens": int(input_tokens),
+                "cached_vram": int(cached_vram),
+                "cached_ram": int(cached_ram),
+                "cached_disk": int(cached_disk),
+                "uncached": max(0, int(input_tokens) - cached_total),
+                "output_tokens": int(output_tokens),
+                "recomputed_prefill": int(recomputed_prefill or 0),
+                "prefill_seconds": float(prefill_seconds or 0.0),
+                "gen_seconds": float(gen_seconds or 0.0),
+                # Session ids are captured under the lock, so a
+                # concurrent model switch cannot attribute this
+                # record to the new session
+                "server_session_id": self._server_session_id,
+                "model_session_id": self._model_session_id,
+            }
+            if self._flush_interval <= 0:
+                try:
+                    self._write_record_locked(record)
+                    self._conn.commit()
+                except Exception:
+                    # Leave no partial write behind; the caller logs
+                    # and generation continues without statistics
+                    try:
+                        self._conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
+                return
+            self._pending.append(record)
+            if self._flush_max_records and (
+                len(self._pending) + len(self._pending_ops) >= self._flush_max_records
+            ):
+                self._flush_locked()
+            elif len(self._pending) + len(self._pending_ops) >= 100_000:
+                # Hard RAM bound even with flush_max_records=0 and
+                # long intervals: flush early rather than grow
+                # without limit
+                self._flush_locked()
 
     # -- queries ---------------------------------------------------------------
 
@@ -551,6 +827,22 @@ class UsageStatsStore:
                 ).fetchall()
             for row in rows:
                 _add_into(totals, _effective_busy(row))
+            # Merge not-yet-flushed records so the dashboard is live
+            # before the next flush; bucket rows are only written at
+            # flush time, so nothing is counted twice
+            for record in self._pending_for(_hour_bucket(start), end, model):
+                totals["requests"] += 1 if record["outcome"] == "completed" else 0
+                totals["failed"] += 1 if record["outcome"] == "failed" else 0
+                totals["aborted"] += 1 if record["outcome"] == "aborted" else 0
+                totals["input_tokens"] += record["input_tokens"]
+                totals["cached_vram"] += record["cached_vram"]
+                totals["cached_ram"] += record["cached_ram"]
+                totals["cached_disk"] += record["cached_disk"]
+                totals["uncached"] += record["uncached"]
+                totals["output_tokens"] += record["output_tokens"]
+                totals["recomputed_prefill"] += record["recomputed_prefill"]
+                totals["prefill_seconds"] += record["prefill_seconds"]
+                totals["gen_seconds"] += record["gen_seconds"]
         return totals
 
     def period_bounds(self, period: str, now: Optional[float] = None) -> tuple[float, float]:
@@ -655,6 +947,36 @@ class UsageStatsStore:
                 duration = row[8] + row[9]
                 if duration > 0:
                     intervals.append((row[0] - duration, row[0]))
+            # Merge not-yet-flushed records belonging to this session;
+            # flushed records are already in the query above
+            for record in self._pending:
+                if session_kind == "server":
+                    if record["server_session_id"] != session_id:
+                        continue
+                elif record["model_session_id"] != session_id:
+                    continue
+                if record["finished_at"] < started:
+                    continue
+                if model and record["model"] != model:
+                    continue
+                totals["input_tokens"] += record["input_tokens"]
+                totals["cached_vram"] += record["cached_vram"]
+                totals["cached_ram"] += record["cached_ram"]
+                totals["cached_disk"] += record["cached_disk"]
+                totals["uncached"] += record["uncached"]
+                totals["output_tokens"] += record["output_tokens"]
+                totals["recomputed_prefill"] += record["recomputed_prefill"]
+                totals["prefill_seconds"] += record["prefill_seconds"]
+                totals["gen_seconds"] += record["gen_seconds"]
+                if record["outcome"] == "completed":
+                    totals["requests"] += 1
+                elif record["outcome"] == "failed":
+                    totals["failed"] += 1
+                elif record["outcome"] == "aborted":
+                    totals["aborted"] += 1
+                duration = record["prefill_seconds"] + record["gen_seconds"]
+                if duration > 0:
+                    intervals.append((record["finished_at"] - duration, record["finished_at"]))
             # Machine busy time is the union of request intervals, so
             # parallel requests are not double-counted
             totals["busy_seconds"] = _interval_union(intervals)
@@ -744,6 +1066,7 @@ class UsageStatsStore:
                     ).fetchone()
                     if not row:
                         return []
+                    row_session_id, row_started = row[0], row[1]
                     rows = self._conn.execute(
                         "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
                         "cached_disk, uncached, output_tokens, recomputed_prefill, "
@@ -764,6 +1087,7 @@ class UsageStatsStore:
                         ).fetchone()
                     if not row:
                         return []
+                    row_session_id, row_started = row[0], row[1]
                     rows = self._conn.execute(
                         "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
                         "cached_disk, uncached, output_tokens, recomputed_prefill, "
@@ -771,6 +1095,11 @@ class UsageStatsStore:
                         "WHERE model_session_id = ? AND finished_at >= ?",
                         (row[0], row[1]),
                     ).fetchall()
+                # Snapshot the buffer under the same lock as the DB
+                # read, so a concurrent flush cannot move a record
+                # from the buffer into the DB between the two reads
+                # and lose it (or count it twice) in this series
+                pending = list(self._pending)
             points: dict[int, dict] = {}
             for row in rows:
                 key = _series_key(int(row[0]), granularity)
@@ -789,6 +1118,34 @@ class UsageStatsStore:
                 elif row[10] == "failed":
                     point["failed"] += 1
                 elif row[10] == "aborted":
+                    point["aborted"] += 1
+            # Merge not-yet-flushed records of this session
+            for record in pending:
+                if kind == "server":
+                    if record["server_session_id"] != row_session_id:
+                        continue
+                elif record["model_session_id"] != row_session_id:
+                    continue
+                if record["finished_at"] < row_started:
+                    continue
+                if model and record["model"] != model:
+                    continue
+                key = _series_key(int(record["finished_at"]), granularity)
+                point = points.setdefault(key, {"bucket_start": key, **_empty_totals()})
+                point["input_tokens"] += record["input_tokens"]
+                point["cached_vram"] += record["cached_vram"]
+                point["cached_ram"] += record["cached_ram"]
+                point["cached_disk"] += record["cached_disk"]
+                point["uncached"] += record["uncached"]
+                point["output_tokens"] += record["output_tokens"]
+                point["recomputed_prefill"] += record["recomputed_prefill"]
+                point["prefill_seconds"] += record["prefill_seconds"]
+                point["gen_seconds"] += record["gen_seconds"]
+                if record["outcome"] == "completed":
+                    point["requests"] += 1
+                elif record["outcome"] == "failed":
+                    point["failed"] += 1
+                elif record["outcome"] == "aborted":
                     point["aborted"] += 1
             result = []
             for key in sorted(points):
@@ -831,11 +1188,31 @@ class UsageStatsStore:
                     "WHERE bucket_start >= ? AND bucket_start < ? ORDER BY bucket_start",
                     (_hour_bucket(lo), hi),
                 ).fetchall()
+            # Snapshot the buffer under the same lock as the DB read,
+            # so a concurrent flush cannot move a record between the
+            # two reads and lose it from this series
+            pending = self._pending_for(_hour_bucket(lo), hi, model)
         points: dict[int, dict] = {}
         for row in rows:
             key = _series_key(row[0], granularity)
             point = points.setdefault(key, {"bucket_start": key, **_empty_totals()})
             _add_into(point, _effective_busy(row[1:]))
+        # Merge not-yet-flushed records into their intervals
+        for record in pending:
+            key = _series_key(int(record["finished_at"]), granularity)
+            point = points.setdefault(key, {"bucket_start": key, **_empty_totals()})
+            point["requests"] += 1 if record["outcome"] == "completed" else 0
+            point["failed"] += 1 if record["outcome"] == "failed" else 0
+            point["aborted"] += 1 if record["outcome"] == "aborted" else 0
+            point["input_tokens"] += record["input_tokens"]
+            point["cached_vram"] += record["cached_vram"]
+            point["cached_ram"] += record["cached_ram"]
+            point["cached_disk"] += record["cached_disk"]
+            point["uncached"] += record["uncached"]
+            point["output_tokens"] += record["output_tokens"]
+            point["recomputed_prefill"] += record["recomputed_prefill"]
+            point["prefill_seconds"] += record["prefill_seconds"]
+            point["gen_seconds"] += record["gen_seconds"]
         result = []
         for key in sorted(points):
             point = points[key]
@@ -952,31 +1329,47 @@ class UsageStatsStore:
             return []
         with self._lock:
             if period in ("since_server_start", "since_model_load"):
-                return [
+                names = {
                     r[0]
                     for r in self._conn.execute(
                         "SELECT DISTINCT model FROM session_records"
                     ).fetchall()
-                ]
+                }
+                # Include not-yet-flushed records of the current sessions
+                for record in self._pending:
+                    if (
+                        record["server_session_id"] is not None
+                        or record["model_session_id"] is not None
+                    ):
+                        names.add(record["model"])
+                return sorted(names)
             if start is not None and end is not None:
                 lo, hi = start, end
             else:
                 lo, hi = self.period_bounds(period)
-            return [
+            names = {
                 r[0]
                 for r in self._conn.execute(
                     "SELECT DISTINCT model FROM buckets "
                     "WHERE bucket_start >= ? AND bucket_start < ?",
                     (_hour_bucket(lo), hi),
                 ).fetchall()
-            ]
+            }
+            names.update(
+                record["model"] for record in self._pending_for(_hour_bucket(lo), hi, None)
+            )
+            return sorted(names)
 
     def first_record(self) -> Optional[float]:
         if not self._require():
             return None
         with self._lock:
             row = self._conn.execute("SELECT MIN(bucket_start) FROM buckets").fetchone()
-            return float(row[0]) if row and row[0] is not None else None
+            first = float(row[0]) if row and row[0] is not None else None
+            if self._pending:
+                pending_first = min(record["finished_at"] for record in self._pending)
+                first = pending_first if first is None else min(first, pending_first)
+            return first
 
 
 def _series_key(epoch: int, granularity: str) -> int:
@@ -1113,6 +1506,13 @@ def apply_config() -> None:
         from common.tabby_config import config
 
         stats_cfg = config.statistics
-        usage_stats.configure(stats_cfg.enabled, stats_cfg.db_path or _default_db_path())
+        usage_stats.configure(
+            stats_cfg.enabled,
+            stats_cfg.db_path or _default_db_path(),
+            stats_cfg.flush_interval_seconds
+            if stats_cfg.flush_interval_seconds is not None
+            else 5.0,
+            stats_cfg.flush_max_records if stats_cfg.flush_max_records is not None else 1000,
+        )
     except Exception as exc:  # noqa: BLE001 - statistics must never block startup
         logger.warning(f"Usage statistics configuration failed: {exc}")

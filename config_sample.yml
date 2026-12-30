@@ -649,6 +649,13 @@ statistics:
   #     input_per_million: 1.0
   #     cached_per_million: 0.1
   #     output_per_million: 5.0
+  # Seconds between batched writes of buffered request records to the
+  # database (default: 5). Set to 0 for immediate persistence of
+  # every request. The dashboard always sees buffered records first.
+  # flush_interval_seconds: 5
+  # Flush early once this many records are pending (default: 1000).
+  # Set to 0 to flush only by interval.
+  # flush_max_records: 1000
 
 # Options for development and experimentation
 developer:

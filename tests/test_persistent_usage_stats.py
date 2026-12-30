@@ -15,9 +15,14 @@ from common.config_models import StatisticsConfig
 from common.usage_stats import UsageStatsStore, _hour_bucket, estimate_costs
 
 
-def make_store(tmp, enabled=True):
+def make_store(tmp, enabled=True, flush_interval_seconds=0.0, flush_max_records=1000):
     store = UsageStatsStore(Path(tmp) / "usage.sqlite3")
-    store.configure(enabled, Path(tmp) / "usage.sqlite3")
+    store.configure(
+        enabled,
+        Path(tmp) / "usage.sqlite3",
+        flush_interval_seconds=flush_interval_seconds,
+        flush_max_records=flush_max_records,
+    )
     return store
 
 
@@ -546,6 +551,498 @@ class SessionExactTests(unittest.TestCase):
         points = self.store.series("since_model_load", granularity="hour")
         self.assertEqual(len(points), 1)
         self.assertEqual(points[0]["input_tokens"], 200)
+
+
+class WriteBufferTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = make_store(self.tmp.name, flush_interval_seconds=60.0, flush_max_records=1000)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _record(self, model="m1", **kw):
+        base = dict(
+            input_tokens=1000,
+            cached_vram=600,
+            cached_ram=200,
+            cached_disk=0,
+            output_tokens=50,
+            prefill_seconds=0.5,
+            gen_seconds=1.0,
+        )
+        base.update(kw)
+        self.store.record_request(model, "completed", **base)
+
+    def test_buffered_records_visible_before_flush(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self.assertEqual(len(self.store._pending), 1)
+        # Live views see the buffered record without a flush
+        self.assertEqual(self.store.query("lifetime")["input_tokens"], 1000)
+        self.assertEqual(self.store.query("since_server_start")["input_tokens"], 1000)
+        self.assertEqual(self.store.query("since_model_load")["input_tokens"], 1000)
+        self.assertEqual(sum(p["input_tokens"] for p in self.store.series("lifetime")), 1000)
+        self.assertEqual(self.store.first_record(), self.store._pending[0]["finished_at"])
+
+    def test_flush_persists_and_matches_immediate(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self._record(input_tokens=2000, cached_vram=1200, cached_ram=400, output_tokens=100)
+        before = self.store.query("lifetime")
+        self.store.flush()
+        self.assertEqual(len(self.store._pending), 0)
+        after = self.store.query("lifetime")
+        # Compare statistics only; period_end is a live timestamp
+        for key in (
+            "requests",
+            "input_tokens",
+            "cached_vram",
+            "cached_ram",
+            "cached_disk",
+            "uncached",
+            "output_tokens",
+            "total_tokens",
+            "prefill_seconds",
+            "gen_seconds",
+        ):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(after["input_tokens"], 3000)
+        self.assertEqual(after["requests"], 2)
+
+    def test_record_limit_flushes_early(self):
+        self.store.configure(
+            True,
+            Path(self.tmp.name) / "usage.sqlite3",
+            flush_interval_seconds=60.0,
+            flush_max_records=2,
+        )
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self.assertEqual(len(self.store._pending), 1)
+        self._record()
+        self.assertEqual(len(self.store._pending), 0)
+        self.assertEqual(self.store.query("lifetime")["requests"], 2)
+
+    def test_interval_flush(self):
+        self.store.configure(
+            True,
+            Path(self.tmp.name) / "usage.sqlite3",
+            flush_interval_seconds=0.2,
+            flush_max_records=0,
+        )
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        deadline = time.time() + 5.0
+        while len(self.store._pending) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(self.store._pending), 0)
+        self.assertEqual(self.store.query("lifetime")["requests"], 1)
+
+    def test_close_flushes_buffer(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self.store.close()
+        reopened = UsageStatsStore(Path(self.tmp.name) / "usage.sqlite3")
+        reopened.configure(True, Path(self.tmp.name) / "usage.sqlite3", flush_interval_seconds=0.0)
+        self.assertEqual(reopened.query("lifetime")["input_tokens"], 1000)
+        reopened.close()
+
+    def test_restart_keeps_persisted_data(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self.store.flush()
+        self.store.close()
+        reopened = UsageStatsStore(Path(self.tmp.name) / "usage.sqlite3")
+        reopened.configure(True, Path(self.tmp.name) / "usage.sqlite3", flush_interval_seconds=0.0)
+        self.assertEqual(reopened.query("lifetime")["input_tokens"], 1000)
+        reopened.close()
+
+    def test_write_error_keeps_records_for_retry(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        # Break the connection so the flush fails
+        self.store._conn.close()
+        self.store.flush()
+        self.assertEqual(len(self.store._pending), 1)
+        # Reopen and retry: the record is persisted exactly once
+        self.store._conn = None
+        self.store.open()
+        self.store.flush()
+        self.assertEqual(len(self.store._pending), 0)
+        self.assertEqual(self.store.query("lifetime")["requests"], 1)
+
+    def test_parallel_queries_during_recording(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        errors = []
+
+        def writer():
+            try:
+                for _ in range(50):
+                    self._record()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(50):
+                    self.store.query("lifetime")
+                    self.store.series("lifetime")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.store.flush()
+        self.assertEqual(self.store.query("lifetime")["requests"], 50)
+
+    def test_flush_preserves_hour_boundary_counts(self):
+        # A record finished after `end` but in the same hour bucket as
+        # `end` must be counted identically before and after flush:
+        # bucket queries select whole hour buckets, so the pending
+        # merge must use bucket boundaries, not exact timestamps
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        end = _hour_bucket(time.time()) + 1800
+        self._record(when=end - 100)
+        self._record(when=end + 600)
+        before = self.store.query("custom", start=end - 3600, end=end)["requests"]
+        self.store.flush()
+        after = self.store.query("custom", start=end - 3600, end=end)["requests"]
+        # Both records share the hour bucket of `end`; bucket queries
+        # select whole buckets, so the count must not change on flush
+        self.assertEqual(before, 2)
+        self.assertEqual(after, before)
+
+    def test_record_captures_session_under_lock(self):
+        # A record recorded while a model switch is in flight must
+        # belong to the session active at record time, not the next one
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record()
+        self.store.record_model_load("m2")
+        self.store.flush()
+        self.assertEqual(self.store.query("since_model_load", model="m1")["requests"], 1)
+        self.assertEqual(self.store.query("since_model_load", model="m2")["requests"], 0)
+
+    def test_configure_none_uses_defaults(self):
+        # None means "not configured": defaults, not immediate / disabled
+        self.store.configure(
+            True,
+            Path(self.tmp.name) / "usage.sqlite3",
+            flush_interval_seconds=None,
+            flush_max_records=None,
+        )
+        self.assertEqual(self.store._flush_interval, 5.0)
+        self.assertEqual(self.store._flush_max_records, 1000)
+
+    def test_busy_interval_writes_are_buffered_until_flush(self):
+        # Opening and closing a busy interval must not commit on its
+        # own: both are deferred to the next flush, so sequential
+        # requests pay no commit per request in buffered mode
+        import sqlite3
+
+        def visible_count():
+            other = sqlite3.connect(str(Path(self.tmp.name) / "usage.sqlite3"))
+            try:
+                return other.execute("SELECT COUNT(*) FROM busy_intervals").fetchone()[0]
+            finally:
+                other.close()
+
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        self.assertEqual(visible_count(), 0)
+        self.store.end_request()
+        self.assertEqual(visible_count(), 0)
+        # Live queries still see the interval via the same connection
+        self.assertEqual(
+            self.store._conn.execute("SELECT COUNT(*) FROM busy_intervals").fetchone()[0],
+            1,
+        )
+        self.store.flush()
+        self.assertEqual(visible_count(), 1)
+
+    def test_sequential_requests_commit_only_on_flush(self):
+        # With the busy-interval writes buffered, sequential
+        # begin/record/end cycles must not commit at all until flush
+        import sqlite3
+
+        class Counting:
+            def __init__(self, conn):
+                self._c = conn
+                self.commits = 0
+                self.writes = 0
+
+            def execute(self, sql, params=()):
+                if sql.lstrip().split()[0].upper() in ("INSERT", "UPDATE", "DELETE"):
+                    self.writes += 1
+                return self._c.execute(sql, params)
+
+            def commit(self):
+                self.commits += 1
+                return self._c.commit()
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        counter = Counting(self.store._conn)
+        self.store._conn = counter
+        for _ in range(20):
+            self.store.begin_request()
+            time.sleep(0.05)  # let the checkpoint see elapsed time
+            self._record()
+            self.store.end_request()
+        self.assertEqual(counter.commits, 0)
+        # Four deferred writes per cycle: interval open, busy segment
+        # on close, checkpoint update, close update
+        self.assertEqual(len(self.store._pending_ops), 80)
+        self.store.flush()
+        self.assertEqual(counter.commits, 1)
+        self.assertEqual(self.store.query("lifetime")["requests"], 20)
+
+    def test_flush_failure_replays_deferred_busy_writes(self):
+        # A failed flush rolls back deferred busy writes; the retry
+        # must replay them exactly once (no lost or doubled segments)
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store.end_request()
+        self._record()
+        self.store._conn.close()
+        self.store.flush()
+        self.assertEqual(len(self.store._pending), 1)
+        self.assertGreater(len(self.store._pending_ops), 0)
+        self.store._conn = None
+        self.store.open()
+        self.store.flush()
+        self.assertEqual(len(self.store._pending), 0)
+        self.assertEqual(len(self.store._pending_ops), 0)
+        self.assertEqual(self.store.query("lifetime")["requests"], 1)
+        row = self.store._conn.execute("SELECT ended_at FROM busy_intervals").fetchone()
+        self.assertIsNotNone(row[0])
+
+    def test_flush_failure_while_interval_open_keeps_busy_time(self):
+        # A failed flush rolls back the open interval INSERT; the
+        # retry must replay it and end_request must still close the
+        # interval, so busy time is neither lost nor doubled
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store._conn.close()
+        self.store.flush()
+        self.assertFalse(self.store._ops_applied)
+        self.store._conn = None
+        self.store.open()
+        self.store.flush()
+        self.store.end_request()
+        self.store.flush()
+        rows = self.store._conn.execute("SELECT id, ended_at FROM busy_intervals").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0][1])
+        self.assertGreater(self.store.query("lifetime")["busy_seconds"], 0.03)
+
+    def test_lifecycle_commit_persists_deferred_ops_once(self):
+        # A lifecycle commit persists deferred busy writes; a later
+        # failed flush must not replay them again (no duplicate
+        # intervals or doubled busy segments)
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store.end_request()
+        self.store.record_model_load("m2")
+        self.assertEqual(len(self.store._pending_ops), 0)
+        self._record()
+        self.store._conn.close()
+        self.store.flush()
+        self.assertFalse(self.store._ops_applied)
+        self.store._conn = None
+        self.store.open()
+        self.store.flush()
+        rows = self.store._conn.execute("SELECT COUNT(*) FROM busy_intervals").fetchone()
+        self.assertEqual(rows[0], 1)
+        busy = self.store._conn.execute("SELECT SUM(busy_seconds) FROM buckets").fetchone()[0]
+        self.assertGreater(busy, 0.03)
+        self.assertLess(busy, 0.2)
+
+    def test_checkpoint_after_failed_flush_does_not_double_count(self):
+        # A lifecycle commit persists the open interval, then a failed
+        # flush rolls back a checkpointed segment. The next checkpoint
+        # must replay first and then read the fresh checkpointed_until,
+        # not re-add the already replayed segment from the stale value
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        started = self.store._conn.execute(
+            "SELECT started_at FROM busy_intervals ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+        self.store._commit_locked()
+        self.store._checkpoint_open_interval(started + 0.10)
+        self.store._pending_ops.append(("INSERT INTO no_such_table VALUES (?)", (1,)))
+        self.store._ops_applied = False
+        self.store.flush()
+        self.assertFalse(self.store._ops_applied)
+        # Drop the poison op (it blocked the flush) and re-enter the
+        # rolled-back state the next checkpoint must recover from
+        self.store._pending_ops = [
+            op for op in self.store._pending_ops if "no_such_table" not in op[0]
+        ]
+        self.store._ops_applied = False
+        self.store._checkpoint_open_interval(started + 0.10)
+        self.store.flush()
+        busy = self.store._conn.execute("SELECT SUM(busy_seconds) FROM buckets").fetchone()[0]
+        self.assertAlmostEqual(busy, 0.10, places=6)
+
+    def test_lifecycle_commit_survives_failed_replay(self):
+        # Deferred ops rolled back by a failed flush must be replayed
+        # before lifecycle writes; a failing replay must not roll
+        # back the new model session
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store._pending_ops.append(("INSERT INTO no_such_table VALUES (?)", (1,)))
+        self.store._ops_applied = False
+        self.store.record_model_load("m2")
+        row = self.store._conn.execute(
+            "SELECT id FROM model_sessions WHERE model = 'm2'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], self.store._model_session_id)
+        self.assertIn(("INSERT INTO no_such_table VALUES (?)", (1,)), self.store._pending_ops)
+
+    def test_long_interval_hard_cap_flushes(self):
+        # flush_max_records=0 with a long interval must still bound
+        # memory: the hard cap flushes early instead of growing
+        self.store.configure(
+            True,
+            Path(self.tmp.name) / "usage.sqlite3",
+            flush_interval_seconds=3600.0,
+            flush_max_records=0,
+        )
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        for _ in range(100_000):
+            self.store.begin_request()
+            self.store.end_request()
+            self._record()
+        # The hard cap flushed early instead of growing unbounded
+        self.assertLess(len(self.store._pending) + len(self.store._pending_ops), 100_000)
+        self.store.flush()
+        self.assertEqual(self.store.query("lifetime")["requests"], 100_000)
+
+    def test_restart_closes_orphan_model_sessions(self):
+        # A crash leaves a model session open; the next start_server
+        # must close it instead of leaving it open forever
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store._conn.close()
+        self.store._conn = None
+        self.store.open()
+        self.store.start_server()
+        open_sessions = self.store._conn.execute(
+            "SELECT COUNT(*) FROM model_sessions WHERE ended_at IS NULL"
+        ).fetchone()[0]
+        self.assertEqual(open_sessions, 0)
+
+    def test_checkpoint_writes_are_buffered(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        time.sleep(0.05)
+        self.store._checkpoint_open_interval(time.time())
+        self.assertGreater(len(self.store._pending_ops), 0)
+        self.store.flush()
+        self.assertEqual(len(self.store._pending_ops), 0)
+        self.store.end_request()
+        self.store.flush()
+        self.assertEqual(len(self.store._pending_ops), 0)
+
+    def test_series_since_start_counts_each_record_once(self):
+        # DB read and pending snapshot must share one lock: a flush
+        # between them would lose (or double-count) buffered records
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        for _ in range(20):
+            self._record()
+        self.store.flush()
+        for _ in range(20):
+            self._record()
+        self.assertEqual(len(self.store._pending), 20)
+        total = sum(p["input_tokens"] for p in self.store.series("since_server_start"))
+        self.assertEqual(total, 40 * 1000)
+        self.store.flush()
+        total = sum(p["input_tokens"] for p in self.store.series("since_server_start"))
+        self.assertEqual(total, 40 * 1000)
+
+    def test_series_consistent_under_concurrent_flush(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        errors = []
+
+        def writer():
+            try:
+                for _ in range(30):
+                    self._record()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def flusher():
+            try:
+                for _ in range(20):
+                    self.store.flush()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(20):
+                    self.store.series("lifetime")
+                    self.store.series("since_server_start")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=writer),
+            threading.Thread(target=writer),
+            threading.Thread(target=flusher),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.store.flush()
+        self.assertEqual(self.store.query("lifetime")["requests"], 60)
+        self.assertEqual(sum(p["requests"] for p in self.store.series("lifetime")), 60)
+
+    def test_time_filters_exclude_future_buffered_records(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        now = time.time()
+        self._record(when=now)
+        self._record(when=now + 3600)
+        # Custom range ending now excludes the future record
+        self.assertEqual(self.store.query("custom", start=now - 10, end=now + 1)["requests"], 1)
+        self.store.flush()
+        self.assertEqual(self.store.query("custom", start=now - 10, end=now + 1)["requests"], 1)
 
 
 if __name__ == "__main__":

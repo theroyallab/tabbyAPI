@@ -1130,6 +1130,25 @@ class StatisticsConfig(BaseConfigModel):
             "api_price_* values for that model. Comparison only."
         ),
     )
+    flush_interval_seconds: Optional[float] = Field(
+        5.0,
+        description=(
+            "Seconds between batched writes of buffered request records "
+            "to the statistics database (default: 5). Set to 0 for "
+            "immediate persistence of every request. The dashboard "
+            "always sees buffered records before they are flushed."
+        ),
+        ge=0,
+    )
+    flush_max_records: Optional[int] = Field(
+        1000,
+        description=(
+            "Flush buffered request records early once this many are "
+            "pending (default: 1000). Set to 0 to disable the count "
+            "trigger and flush only by interval."
+        ),
+        ge=0,
+    )
 
 
 class DeveloperConfig(BaseConfigModel):
