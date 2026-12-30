@@ -627,11 +627,12 @@ class UsageStatsStore:
                     (hi, lo),
                 ).fetchall()
             now = time.time()
-            return sum(
-                min(ended or now, hi) - max(started, lo)
+            clipped = [
+                (max(started, lo), min(ended or now, hi))
                 for started, ended in rows
                 if min(ended or now, hi) > max(started, lo)
-            )
+            ]
+            return _interval_union(clipped)
 
     # -- server / model lifecycle ------------------------------------------
 
@@ -652,11 +653,10 @@ class UsageStatsStore:
             # Recover from a previous process: close any interval left
             # open by a crash at its last checkpoint, discarding at most
             # one checkpoint interval of unrecorded time
-            row = self._conn.execute(
+            for row in self._conn.execute(
                 "SELECT id, model, checkpointed_until FROM busy_intervals "
-                "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            if row:
+                "WHERE ended_at IS NULL ORDER BY id"
+            ).fetchall():
                 self._busy_interval_id = row[0]
                 self._checkpoint_open_interval(row[2])
                 self._conn.execute(
@@ -1067,13 +1067,22 @@ class UsageStatsStore:
                     if not row:
                         return []
                     row_session_id, row_started = row[0], row[1]
-                    rows = self._conn.execute(
-                        "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
-                        "cached_disk, uncached, output_tokens, recomputed_prefill, "
-                        "prefill_seconds, gen_seconds, outcome FROM session_records "
-                        "WHERE server_session_id = ? AND finished_at >= ?",
-                        (row[0], row[1]),
-                    ).fetchall()
+                    if model:
+                        rows = self._conn.execute(
+                            "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
+                            "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                            "prefill_seconds, gen_seconds, outcome FROM session_records "
+                            "WHERE server_session_id = ? AND finished_at >= ? AND model = ?",
+                            (row[0], row[1], model),
+                        ).fetchall()
+                    else:
+                        rows = self._conn.execute(
+                            "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
+                            "cached_disk, uncached, output_tokens, recomputed_prefill, "
+                            "prefill_seconds, gen_seconds, outcome FROM session_records "
+                            "WHERE server_session_id = ? AND finished_at >= ?",
+                            (row[0], row[1]),
+                        ).fetchall()
                 else:
                     if model:
                         row = self._conn.execute(

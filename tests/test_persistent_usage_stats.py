@@ -1044,6 +1044,56 @@ class WriteBufferTests(unittest.TestCase):
         self.store.flush()
         self.assertEqual(self.store.query("custom", start=now - 10, end=now + 1)["requests"], 1)
 
+    def test_restart_closes_all_orphan_busy_intervals(self):
+        # A crash can leave more than one busy interval open; restart
+        # must close every one, not just the newest
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self.store.begin_request()
+        now = time.time()
+        self.store._conn.execute(
+            "INSERT INTO busy_intervals (model, started_at, checkpointed_until) VALUES (?, ?, ?)",
+            ("m1", now - 10, now - 10),
+        )
+        self.store._conn.commit()
+        self.store.start_server()
+        open_count = self.store._conn.execute(
+            "SELECT COUNT(*) FROM busy_intervals WHERE ended_at IS NULL"
+        ).fetchone()[0]
+        self.assertEqual(open_count, 0)
+
+    def test_busy_seconds_in_range_uses_union_not_sum(self):
+        # Overlapping intervals from different models must not be
+        # double-counted when no model filter is given
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        now = time.time()
+        self.store._conn.execute(
+            "INSERT INTO busy_intervals (model, started_at, ended_at, checkpointed_until) "
+            "VALUES (?, ?, ?, ?)",
+            ("m1", now - 10, now, now - 10),
+        )
+        self.store._conn.execute(
+            "INSERT INTO busy_intervals (model, started_at, ended_at, checkpointed_until) "
+            "VALUES (?, ?, ?, ?)",
+            ("m2", now - 5, now + 5, now - 5),
+        )
+        self.store._conn.commit()
+        self.assertAlmostEqual(self.store._busy_seconds_in_range(0, now + 10, None), 15.0)
+        self.assertAlmostEqual(self.store._busy_seconds_in_range(0, now + 10, "m1"), 10.0)
+
+    def test_series_since_server_start_filters_by_model(self):
+        self.store.start_server()
+        self.store.record_model_load("m1")
+        self._record(model="m1")
+        self.store.record_model_load("m2")
+        self._record(model="m2", input_tokens=2000)
+        self.store.flush()
+        total = sum(p["input_tokens"] for p in self.store.series("since_server_start", model="m1"))
+        self.assertEqual(total, 1000)
+        total = sum(p["input_tokens"] for p in self.store.series("since_server_start"))
+        self.assertEqual(total, 3000)
+
 
 if __name__ == "__main__":
     unittest.main()
