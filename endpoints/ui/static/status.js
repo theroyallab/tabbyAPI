@@ -1698,10 +1698,24 @@ function usageMetricValue(p, metric, settings) {
   }
 }
 
+function syncUsageNav() {
+  // Lifetime always spans first record to now, so shifting or
+  // resetting would only produce meaningless ranges; disable the
+  // navigation controls for it and re-enable them otherwise
+  const lifetime = state.usageView?.kind === "period" && state.usageView.period === "lifetime";
+  for (const id of ["usage-prev", "usage-next", "usage-now"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = lifetime;
+    el.title = lifetime ? "Lifetime always covers all recorded data" : "";
+  }
+}
+
 function renderUsageChart(data) {
   const canvas = $("usage-chart");
   const view = state.usageView;
   if (!canvas || !view) return;
+  syncUsageNav();
   if (view.kind === "period" && view.period === "lifetime" && !view.granularity && data.first_record) {
     // Dynamic lifetime resolution from the recorded span
     view.granularity = granularityForSpan(Date.now() - data.first_record * 1000);
@@ -2060,6 +2074,9 @@ function bindUsageControls() {
     state.usageCustom = null;
     usageResetView();
   });
+  // Lifetime is always first-record-to-now: navigation is disabled
+  // for it and re-enabled for every other period (see renderUsageChart)
+  syncUsageNav();
   const canvas = $("usage-chart");
   canvas.addEventListener("mousemove", (e) => usageCanvasEvent(e));
   canvas.addEventListener("touchstart", (e) => usageCanvasEvent(e), { passive: true });
@@ -2069,6 +2086,9 @@ function bindUsageControls() {
 
 function usageShift(direction) {
   const view = state.usageView;
+  // Lifetime always spans first record to now; shifting would invent
+  // ranges before the first record or far in the future
+  if (view.kind === "period" && view.period === "lifetime") return;
   if (view.kind === "period" && state.usage?.totals) {
     // Previous/next instance of the same period (previous day, week, …)
     const start = state.usage.totals.period_start * 1000;

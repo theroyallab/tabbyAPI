@@ -190,6 +190,25 @@ def main(base: str) -> int:
         page.wait_for_function(
             "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
         )
+        # Lifetime navigation is disabled: no shifting to epoch/future
+        check(
+            all(
+                page.eval_on_selector(f"#{bid}", "el => el.disabled")
+                for bid in ("usage-prev", "usage-next", "usage-now")
+            ),
+            "lifetime disables prev/next/Now navigation",
+        )
+        check(
+            page.eval_on_selector("#usage-period", "el => el.value") == "lifetime",
+            "disabled navigation keeps lifetime period",
+        )
+        page.select_option("#usage-period", "week")
+        page.wait_for_function("() => !document.querySelector('#usage-prev').disabled")
+        check(True, "navigation re-enabled for week")
+        page.select_option("#usage-period", "lifetime")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length > 0"
+        )
         set_range(2, 1)
         page.click("#usage-custom-btn")
         page.wait_for_function(
