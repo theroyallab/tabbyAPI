@@ -86,6 +86,67 @@ def main(base: str) -> int:
         page.wait_for_selector(".usage-stat")
         stats = page.eval_on_selector_all(".usage-stat-value", "els => els.map(e => e.textContent)")
         check(any(s not in ("0", "–") for s in stats), f"totals rendered: {stats}")
+        # Model breakdown collapses independently of the card, defaults
+        # collapsed, shows the model count, and persists its state
+        check(
+            page.eval_on_selector("#usage-models-body", "el => el.hidden")
+            and page.eval_on_selector("#usage-models-toggle", "el => el.getAttribute('aria-expanded')")
+            == "false",
+            "model breakdown collapsed by default",
+        )
+        check(
+            page.eval_on_selector("#usage-models-count", "el => el.textContent") == "2 models",
+            "breakdown header shows model count",
+        )
+        check(
+            page.eval_on_selector("#usage-models-chevron", "el => getComputedStyle(el).transform")
+            == "none",
+            "breakdown chevron points down when collapsed",
+        )
+        page.click("#usage-models-toggle")
+        page.wait_for_function(
+            "() => !document.querySelector('#usage-models-body').hidden"
+            " && getComputedStyle(document.querySelector('#usage-models-chevron')).transform !== 'none'"
+        )
+        check(
+            "test-model" in page.inner_text("#usage-models"),
+            "expanded breakdown shows model rows",
+        )
+        check(
+            page.eval_on_selector("#usage-models-toggle", "el => el.getAttribute('aria-expanded')")
+            == "true",
+            "expanded breakdown: aria-expanded true",
+        )
+        check(
+            page.eval_on_selector("#usage-note", "el => el.parentElement.id") == "usage-body",
+            "cost note stays outside the collapsible breakdown",
+        )
+        page.reload()
+        page.wait_for_selector("#usage-toggle")
+        page.wait_for_selector(".usage-stat")
+        if page.eval_on_selector("#usage-body", "el => el.hidden"):
+            page.click("#usage-toggle")
+        page.wait_for_function("() => !document.querySelector('#usage-models-body').hidden")
+        check(True, "expanded breakdown state survives reload")
+        page.click("#usage-models-toggle")
+        page.wait_for_function("() => document.querySelector('#usage-models-body').hidden")
+        check(
+            page.eval_on_selector("#usage-models-count", "el => el.textContent") == "2 models",
+            "collapsed breakdown keeps model count in header",
+        )
+        # Model filter change updates the count
+        page.select_option("#usage-model", "test-model")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-models-count').textContent === '1 model'"
+        )
+        check(True, "model filter updates breakdown count")
+        page.select_option("#usage-model", "")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-models-count').textContent === '2 models'"
+        )
+        # Leave the breakdown expanded for the period checks below
+        page.click("#usage-models-toggle")
+        page.wait_for_function("() => !document.querySelector('#usage-models-body').hidden")
         # With cost parameters configured both estimates must be shown;
         # without any configuration the cost note stays hidden
         note = page.inner_text("#usage-note")

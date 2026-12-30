@@ -89,6 +89,8 @@ const state = {
   usageView: null,
   // Collapsible card state, persisted in local storage; default collapsed
   usageExpanded: load("usage-expanded", false),
+  // Model breakdown collapses independently of the card; default collapsed
+  usageModelsExpanded: load("usage-models-expanded", false),
   usageTodayFetchedAt: -Infinity,
 };
 
@@ -1536,6 +1538,13 @@ function usageResetView() {
   fetchUsage(true);
 }
 
+function setUsageModelsExpanded(expanded) {
+  state.usageModelsExpanded = expanded;
+  save("usage-models-expanded", expanded);
+  $("usage-models-body").hidden = !expanded;
+  $("usage-models-toggle").setAttribute("aria-expanded", String(expanded));
+}
+
 function setUsageExpanded(expanded) {
   state.usageExpanded = expanded;
   save("usage-expanded", expanded);
@@ -1649,6 +1658,11 @@ function renderUsage() {
       el("span", { class: "muted" }, "No model activity in the selected period."),
     ]),
   );
+  // The breakdown header always shows how many models the current
+  // period and filter produced, even while collapsed
+  $("usage-models-count").textContent = modelRows.length
+    ? `${modelRows.length.toLocaleString()} model${modelRows.length === 1 ? "" : "s"}`
+    : "";
   // Keep the model filter in sync with what the server knows about
   const select = $("usage-model");
   const wanted = new Set(["", ...(data.models || []).map((m) => m.model)]);
@@ -2036,6 +2050,9 @@ function bindUsageControls() {
   $("usage-toggle").addEventListener("click", () => setUsageExpanded(!state.usageExpanded));
   $("usage-body").hidden = !state.usageExpanded;
   $("usage-toggle").setAttribute("aria-expanded", String(state.usageExpanded));
+  $("usage-models-toggle").addEventListener("click", () => setUsageModelsExpanded(!state.usageModelsExpanded));
+  $("usage-models-body").hidden = !state.usageModelsExpanded;
+  $("usage-models-toggle").setAttribute("aria-expanded", String(state.usageModelsExpanded));
   $("usage-period").addEventListener("change", (e) => {
     if (e.target.value === "custom") {
       if (state.usageLastCustom) {

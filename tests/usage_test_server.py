@@ -72,6 +72,10 @@ def main() -> None:
             when=when,
         )
     store.record_request("test-model", "aborted", 300, 100, 0, 0, 5, 0.1, 0.2, when=now)
+    # A second model so the breakdown header count and the model
+    # filter can be exercised; only present in the current session
+    store.record_model_load("test-model-2")
+    store.record_request("test-model-2", "completed", 500, 200, 100, 0, 25, 0.2, 0.4, when=now)
     us.usage_stats = store
     core_router.usage_stats = store
     if os.environ.get("USAGE_TEST_NO_COSTS"):

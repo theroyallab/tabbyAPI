@@ -742,11 +742,39 @@ button.bar-button:hover { border-color: var(--accent); }
   font-variant-numeric: tabular-nums;
 }
 
-.usage-models-heading {
+.usage-models-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  background: none;
+  border: none;
   border-top: 1px solid var(--border);
-  margin: 12px 0 6px;
-  padding-top: 10px;
+  margin: 12px 0 0;
+  padding: 10px 0 6px;
+  font: inherit;
   font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.usage-models-heading {
+  flex: none;
+}
+
+.usage-models-count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-models-toggle .usage-chevron {
+  margin-left: auto;
+}
+
+.usage-models-toggle[aria-expanded="true"] .usage-chevron {
+  transform: rotate(180deg);
 }
 
 .usage-models {

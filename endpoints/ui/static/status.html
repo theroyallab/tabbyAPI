@@ -155,8 +155,14 @@
           <figure class="chart usage-chart-figure">
             <canvas id="usage-chart" height="220"></canvas>
           </figure>
-          <h3 class="usage-models-heading">Model breakdown</h3>
-          <div id="usage-models" class="usage-models"></div>
+          <button id="usage-models-toggle" class="usage-models-toggle" type="button" aria-expanded="false" aria-controls="usage-models-body">
+            <span class="usage-models-heading">Model breakdown</span>
+            <span id="usage-models-count" class="usage-models-count muted"></span>
+            <svg id="usage-models-chevron" class="usage-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div id="usage-models-body" hidden>
+            <div id="usage-models" class="usage-models"></div>
+          </div>
           <p id="usage-note" class="hint"></p>
           <div id="usage-tooltip" class="usage-tooltip" hidden></div>
         </div>
