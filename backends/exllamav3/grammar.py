@@ -35,17 +35,20 @@ def _llguidance_ready() -> bool:
 # between JSON tokens a model that wants to stop can idle on whitespace until
 # max_tokens without ever satisfying the schema.
 #
-# The separators are the ones models write by habit, ": " and ", ". With the
-# bare ":" and "," the space a model wants next is illegal, so it can't emit
-# its usual ' "' token to open a string and takes some other token beginning
-# with a quote instead ('":"', '">', '", "'), whose remainder lands inside the
-# value: {"city":">Tokyo"}. Fixed separators keep the output on one line with
-# no way to stall. Clients that need pretty-printed output can send
+# The separators are regexes that make one space optional, because models write
+# both forms and denying either one corrupts strings. With the bare ":" and ","
+# a model that wants a space can't emit its usual ' "' token to open a string
+# and takes some other token beginning with a quote instead ('":"', '">',
+# '", "'), whose remainder lands inside the value: {"city":">Tokyo"}. With the
+# space required, a model writing compact JSON can't emit its '":"' token and
+# may take "':'" instead, which leaves the key open: {"kind':'answer', ...
+# At most one space keeps the output on one line with no way to stall. Clients
+# that need pretty-printed output can send
 # {"x-guidance": {"whitespace_flexible": true}}.
 JSON_SCHEMA_GUIDANCE_DEFAULTS = {
     "whitespace_flexible": False,
-    "key_separator": ": ",
-    "item_separator": ", ",
+    "key_separator": ": ?",
+    "item_separator": ", ?",
 }
 
 
