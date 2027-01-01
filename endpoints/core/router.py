@@ -912,7 +912,16 @@ async def switch_sampler_override(data: SamplerOverrideSwitchRequest):
 
             raise HTTPException(400, error_message) from e
     elif data.overrides:
-        sampling.overrides_from_dict(data.overrides)
+        try:
+            overrides = sampling.validate_inline_overrides(
+                data.overrides, "the override switch request"
+            )
+        except TypeError as e:
+            error_message = handle_request_error(str(e), exc_info=False).error.message
+
+            raise HTTPException(400, error_message) from e
+
+        sampling.overrides_from_dict(overrides)
     else:
         error_message = handle_request_error(
             "A sampler override preset or dictionary wasn't provided.",
