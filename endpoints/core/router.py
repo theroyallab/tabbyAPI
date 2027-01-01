@@ -808,13 +808,7 @@ async def key_permission(request: Request) -> AuthPermissionResponse:
     - Authorization
     """
 
-    try:
-        permission = get_key_permission(request)
-        return AuthPermissionResponse(permission=permission)
-    except ValueError as exc:
-        error_message = handle_request_error(str(exc)).error.message
-
-        raise HTTPException(400, error_message) from exc
+    return AuthPermissionResponse(permission=get_key_permission(request))
 
 
 @router.get("/v1/templates", dependencies=[Depends(check_api_key)])

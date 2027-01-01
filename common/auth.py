@@ -15,8 +15,6 @@ from loguru import logger
 from pydantic import BaseModel, PrivateAttr
 from ruamel.yaml import YAML
 
-from common.utils import coalesce
-
 AUTH_FILE = "api_tokens.yml"
 
 # Seconds between checks for changes to the auth file
@@ -213,24 +211,27 @@ def get_key_permission(request: Request):
     auth_keys = AUTH_KEYS
 
     # Hyphens are okay here
-    test_key = coalesce(
-        request.headers.get("x-admin-key"),
-        request.headers.get("x-api-key"),
-        request.headers.get("authorization"),
+    # An empty header counts as absent, same as in the depends functions
+    test_key = (
+        request.headers.get("x-admin-key")
+        or request.headers.get("x-api-key")
+        or request.headers.get("authorization")
+        or ""
     )
 
-    if test_key is None:
-        raise ValueError("The provided authentication key is missing.")
+    split_key = test_key.split(" ")
+    if split_key[0].lower() == "bearer":
+        test_key = split_key[1] if len(split_key) > 1 else ""
 
-    if test_key.lower().startswith("bearer"):
-        test_key = test_key.split(" ")[1]
+    if not test_key:
+        raise HTTPException(401, "The provided authentication key is missing.")
 
     if auth_keys.verify_key(test_key, "admin_key"):
         return "admin"
     elif auth_keys.verify_key(test_key, "api_key"):
         return "api"
     else:
-        raise ValueError("The provided authentication key is invalid.")
+        raise HTTPException(401, "The provided authentication key is invalid.")
 
 
 async def check_api_key(x_api_key: str = Header(None), authorization: str = Header(None)):
