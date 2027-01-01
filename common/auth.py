@@ -12,8 +12,9 @@ from typing import List, Optional, Union
 import aiofiles
 from fastapi import Header, HTTPException, Request
 from loguru import logger
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, ConfigDict, PrivateAttr
 from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
 
 from common.utils import coalesce
 
@@ -34,6 +35,9 @@ class AuthKeys(BaseModel):
     api_key accepts either a single key or a list of keys, so access can
     be granted (and revoked) per user. There is always exactly one admin_key.
     """
+
+    # Validation errors quote the rejected input, which holds the keys
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     api_key: Union[str, List[str]]
     admin_key: str
@@ -78,6 +82,17 @@ async def _read_auth_file(path: str = AUTH_FILE) -> AuthKeys:
         return AuthKeys.model_validate(auth_keys_dict)
 
 
+def _describe_reload_error(exc: Exception) -> str:
+    """Describe why the auth file can't be used without quoting its contents."""
+
+    # The message of a YAML error can include the line it's on, keys and all
+    if isinstance(exc, YAMLError):
+        mark = getattr(exc, "problem_mark", None)
+        return f"invalid YAML on line {mark.line + 1}" if mark else "invalid YAML"
+
+    return str(exc)
+
+
 async def _watch_auth_file():
     """
     Poll the auth file for changes and reload the working set of keys.
@@ -110,7 +125,10 @@ async def _watch_auth_file():
             try:
                 AUTH_KEYS = await _read_auth_file()
             except Exception as exc:
-                logger.warning(f"Failed to reload {AUTH_FILE}, keeping the previous keys: {exc}")
+                logger.warning(
+                    f"Failed to reload {AUTH_FILE}, keeping the previous keys: "
+                    f"{_describe_reload_error(exc)}"
+                )
                 continue
 
         logger.info(
