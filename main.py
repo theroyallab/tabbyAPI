@@ -52,8 +52,7 @@ async def entrypoint_async():
             "port with `network.port` in config.yml or --port.\n"
             "Exiting."
         )
-
-        return
+        raise SystemExit(1)
 
     # Set sampler parameter overrides if provided. Do this before the model
     # load so a bad preset name fails fast instead of after a long load

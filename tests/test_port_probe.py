@@ -1,9 +1,11 @@
 """The startup port check binds the configured address rather than connecting to localhost."""
 
+import asyncio
 import socket
 
 import pytest
 
+import main
 from common.networking import port_bind_error
 
 
@@ -79,3 +81,16 @@ def test_port_from_a_closed_listener_is_reusable(free_port):
             conn.close()
             client.close()
     assert port_bind_error("127.0.0.1", free_port) is None
+
+
+def test_startup_on_a_taken_port_exits_with_an_error(free_port, monkeypatch):
+    """A supervisor can't tell a failed start from a clean stop by exit status 0."""
+
+    monkeypatch.setattr(main.config.network, "host", "127.0.0.1")
+    monkeypatch.setattr(main.config.network, "port", free_port)
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", free_port))
+        taken.listen()
+        with pytest.raises(SystemExit) as stopped:
+            asyncio.run(main.entrypoint_async())
+    assert stopped.value.code == 1
