@@ -309,8 +309,8 @@ class BaseSamplerRequest(BaseModel):
         default_factory=lambda: get_default_sampler_value("json_schema"),
         description=(
             "Constrain generation to a JSON schema (also settable via "
-            'response_format). Output is single-line JSON with ": " and ", " '
-            "separators: optional whitespace is disabled in the grammar so "
+            "response_format). Output is single-line JSON with at most one "
+            'space after each ":" and ",": other whitespace is disabled in the grammar so '
             "generation cannot stall on whitespace. Add "
             '{"x-guidance": {"whitespace_flexible": true}} to the schema to allow it.'
         ),

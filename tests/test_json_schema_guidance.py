@@ -17,9 +17,9 @@ def test_default_disables_optional_whitespace():
     out = prepare_json_schema(SCHEMA)
     assert out["x-guidance"] == JSON_SCHEMA_GUIDANCE_DEFAULTS
     assert out["x-guidance"]["whitespace_flexible"] is False
-    # The separators models write by habit; bare ones corrupt string values
-    assert out["x-guidance"]["key_separator"] == ": "
-    assert out["x-guidance"]["item_separator"] == ", "
+    # One optional space; requiring or forbidding it corrupts keys or values
+    assert out["x-guidance"]["key_separator"] == ": ?"
+    assert out["x-guidance"]["item_separator"] == ", ?"
     assert "x-guidance" not in SCHEMA  # input not mutated
     assert out["properties"] is SCHEMA["properties"]
 
@@ -79,7 +79,10 @@ def test_grammars_accept_single_line_json_only():
 
     good = '{"a": "x", "b": 1}'
     assert accepts(plain, tokenizer, raw, good)
-    assert not accepts(plain, tokenizer, raw, '{"a":"x","b":1}')
+    assert accepts(plain, tokenizer, raw, '{"a":"x","b":1}')
+    assert not accepts(plain, tokenizer, raw, '{"a":  "x", "b": 1}')
+    assert not accepts(plain, tokenizer, raw, '{"a": "x",  "b": 1}')
+    assert not accepts(plain, tokenizer, raw, '{"a":\n"x", "b": 1}')
     assert not accepts(plain, tokenizer, raw, '{\n  "a": "x", "b": 1}')
     assert not accepts(plain, tokenizer, raw, "\n\n" + good)
 
