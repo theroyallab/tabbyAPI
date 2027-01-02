@@ -1,6 +1,6 @@
 """Common types for OAI."""
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_serializer
 from typing import Optional, Union
 
 from common.sampling import BaseSamplerRequest, get_default_sampler_value
@@ -123,6 +123,15 @@ class CommonCompletionRequest(BaseSamplerRequest):
             "KV pages or recurrent checkpoints. Excluded from serialization/logs."
         ),
     )
+
+    @field_validator("response_format", "n", mode="before")
+    @classmethod
+    def use_default_for_null(cls, v, info: ValidationInfo):
+        """Some clients send unset fields as null. Treat those like missing ones."""
+
+        if v is None:
+            return cls.model_fields[info.field_name].get_default(call_default_factory=True)
+        return v
 
     # Extra OAI request stuff
     best_of: Optional[int] = Field(
