@@ -3,6 +3,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from common import networking
 
 
@@ -53,3 +55,20 @@ def test_credentials_are_redacted(monkeypatch):
 def test_non_object_body_is_logged(monkeypatch):
     out = logged(monkeypatch, FakeRequest({}, b'[{"api_key": "sk-secret"}, 1]'))
     assert "sk-secret" not in out and "Body: [{'api_key': '[REDACTED]'}, 1]" in out
+
+
+def test_body_with_byte_order_mark_is_logged(monkeypatch):
+    out = logged(monkeypatch, FakeRequest({}, b'\xef\xbb\xbf{"x": 1}'))
+    assert "Body: {'x': 1}" in out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"api_key": "sk-secret"', b'{"x": "\xe9"}', b"[" * 5000 + b"]" * 5000],
+    ids=["malformed", "not UTF-8", "nested too deep"],
+)
+def test_unparsable_body_is_omitted(monkeypatch, body):
+    out = logged(monkeypatch, FakeRequest({"host": "127.0.0.1:5000"}, body))
+    assert "sk-secret" not in out
+    assert "127.0.0.1:5000" in out
+    assert "Body: [omitted: request body could not be parsed as JSON]" in out
