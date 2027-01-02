@@ -457,7 +457,7 @@ async def cancel_status_job(request_id: str):
 )
 async def unload_model():
     """Unloads the currently loaded model."""
-    await model.unload_model(skip_wait=True)
+    await model.unload_model(skip_wait=True, expected=model.container)
 
 
 @router.post("/v1/download", dependencies=[Depends(check_admin_key)])
