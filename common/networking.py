@@ -292,7 +292,11 @@ async def log_request(request: Request):
     if request.method != "GET":
         body_bytes = await request.body()
         if body_bytes:
-            body = redact_sensitive_values(json.loads(body_bytes.decode("utf-8")))
+            try:
+                body = redact_sensitive_values(json.loads(body_bytes))
+            except (ValueError, RecursionError):
+                # Only a log line. The route decides how to answer this body.
+                body = "[omitted: request body could not be parsed as JSON]"
             log_message.append(f"Body: {body}")
 
     logger.info("Request " + "\n".join(log_message))
