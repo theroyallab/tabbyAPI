@@ -1,6 +1,5 @@
-import re
 import json
-from itertools import zip_longest
+import re
 from loguru import logger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, unframed_param_value
@@ -43,8 +42,11 @@ DETECT = FormatSignature(
 
 _OUTER = re.compile(r"<tool_call:opensource>(.*?)</tool_call:opensource>", re.DOTALL)
 _FUNC_NAME = re.compile(r"^(.*?)(?=<tool_sep:opensource>|<arg_key:opensource>|$)", re.DOTALL)
-_ARG_KEY = re.compile(r"<arg_key:opensource>(.*?)</arg_key:opensource>", re.DOTALL)
-_ARG_VALUE = re.compile(r"<arg_value:opensource>(.*?)</arg_value:opensource>", re.DOTALL)
+_ARG_TOKEN = re.compile(
+    r"<arg_key:opensource>(.*?)</arg_key:opensource>"
+    r"|<arg_value:opensource>(.*?)</arg_value:opensource>",
+    re.DOTALL,
+)
 
 
 def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
@@ -62,14 +64,17 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
         if not func_name:
             continue
 
-        # Extract interleaved key/value pairs
-        keys = [m.group(1).strip() for m in _ARG_KEY.finditer(inner)]
-        values = [m.group(1) for m in _ARG_VALUE.finditer(inner)]
-
+        # Pair interleaved key/value tags in stream order so literal tag text
+        # inside a value is ignored and orphan tags cannot crash or shift args
         declared = (param_types or {}).get(func_name, {})
         args: dict[str, any] = {}
-        for key, val in zip_longest(keys, values):
-            args[key] = unframed_param_value(val, declared.get(key))
+        pending_key: str | None = None
+        for m in _ARG_TOKEN.finditer(inner):
+            if m.group(1) is not None:
+                pending_key = m.group(1).strip()
+            elif pending_key is not None:
+                args[pending_key] = unframed_param_value(m.group(2), declared.get(pending_key))
+                pending_key = None
 
         args_json = json.dumps(args, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
