@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import math
 from typing import Callable, List, Optional, Tuple
 
 import torch
@@ -11,6 +12,7 @@ from exllamav3.generator.sampler import (
     SS_RepP,
     SS_PresFreqP,
     SS_Argmax,
+    SS_TopNSigma,
     SS_MinP,
     SS_TopK,
     SS_TopP,
@@ -251,11 +253,13 @@ class ExllamaV3SamplerBuilder:
         if not params.temperature_last:
             builder.temperature(params.temperature)
 
-        # min-P, top-K, top-P is the order the backend's fused sampling kernel
-        # accepts (and the order its own ComboSampler uses). Any other order with
-        # two or more of them active falls back to the step-by-step path, which
-        # sorts and renormalizes between steps and costs several times as much
-        # per token
+        # top-n-sigma, min-P, top-K, top-P is the order the backend's fused
+        # sampling kernel accepts (and the order its own ComboSampler uses).
+        # Any other order with two or more of them active falls back to the
+        # step-by-step path, which sorts and renormalizes between steps and
+        # costs several times as much per token
+        top_n_sigma = unwrap(params.top_n_sigma, 0.0)
+        builder.top_n_sigma(top_n_sigma)
         builder.min_p(params.min_p)
         builder.top_k(params.top_k)
         builder.top_p(params.top_p)
@@ -265,6 +269,8 @@ class ExllamaV3SamplerBuilder:
 
         if params.temperature != 1.0:
             shaping.append(("temperature", params.temperature))
+        if top_n_sigma > 0 and not math.isinf(top_n_sigma):
+            shaping.append(("top_n_sigma", top_n_sigma))
         if params.min_p > 0:
             shaping.append(("min_p", params.min_p))
         if params.top_k > 0:
@@ -326,6 +332,9 @@ class ExllamaV3SamplerBuilder:
 
     def temperature(self, temp):
         self.stack.append(SS_Temperature(temp))
+
+    def top_n_sigma(self, top_n_sigma):
+        self.stack.append(SS_TopNSigma(top_n_sigma))
 
     def top_k(self, top_k):
         self.stack.append(SS_TopK(top_k))

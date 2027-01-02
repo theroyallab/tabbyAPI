@@ -2,6 +2,7 @@
 
 import aiofiles
 import json
+import math
 import pathlib
 from pydantic_core import ValidationError
 from ruamel.yaml import YAML
@@ -50,6 +51,7 @@ REASONING_OVERRIDE_FIELDS = frozenset(
         "banned_tokens",
         "temperature",
         "temperature_last",
+        "top_n_sigma",
         "top_k",
         "top_p",
         "min_p",
@@ -152,6 +154,15 @@ class BaseSamplerRequest(BaseModel):
     top_a: Optional[float] = Field(default_factory=lambda: get_default_sampler_value("top_a", 0.0))
 
     min_p: Optional[float] = Field(default_factory=lambda: get_default_sampler_value("min_p", 0.0))
+
+    top_n_sigma: Optional[float] = Field(
+        default_factory=lambda: get_default_sampler_value("top_n_sigma", 0.0),
+        description=(
+            "Top-n-sigma truncation: keep tokens whose logit is within n standard "
+            "deviations of the top logit. Values <= 0 disable it."
+        ),
+        examples=[1.0],
+    )
 
     tfs: Optional[float] = Field(
         default_factory=lambda: get_default_sampler_value("tfs", 1.0),
@@ -473,6 +484,15 @@ class BaseSamplerRequest(BaseModel):
         """loop_detect_window, now an alias of this field, took a size in tokens."""
 
         return bool(v) if isinstance(v, int) else v
+
+    @field_validator("top_n_sigma")
+    def check_top_n_sigma(cls, v):
+        """Reject NaN; values <= 0 (including llama.cpp's -1) disable top_n_sigma."""
+
+        if v is not None and math.isnan(v):
+            raise ValueError("top_n_sigma must not be NaN")
+
+        return v
 
     @field_validator("top_k", mode="before")
     def convert_top_k(cls, v):

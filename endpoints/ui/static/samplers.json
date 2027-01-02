@@ -20,6 +20,7 @@
         { "key": "top_k", "label": "Top K", "type": "int", "min": 0, "max": 200, "step": 1, "default": 0 },
         { "key": "top_p", "label": "Top P", "type": "float", "min": 0, "max": 1, "step": 0.01, "default": 1.0 },
         { "key": "min_p", "label": "Min P", "type": "float", "min": 0, "max": 1, "step": 0.01, "default": 0.0 },
+        { "key": "top_n_sigma", "label": "Top-n-sigma", "type": "float", "min": 0, "max": 5, "step": 0.05, "default": 0.0, "hint": "Keep tokens within n standard deviations of the top logit. 0 disables." },
         { "key": "temperature_last", "label": "Temperature last", "type": "bool", "default": false },
         { "key": "xtc_probability", "label": "XTC probability", "type": "float", "min": 0, "max": 1, "step": 0.01, "default": 0.0 },
         { "key": "xtc_threshold", "label": "XTC threshold", "type": "float", "min": 0, "max": 1, "step": 0.01, "default": 0.1 },
