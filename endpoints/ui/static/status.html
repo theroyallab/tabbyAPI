@@ -100,6 +100,74 @@
 
     <!-- Live status -->
     <section id="live-pane" class="pane" aria-label="Live status">
+      <div class="card usage-card" id="usage-card">
+        <button id="usage-toggle" class="usage-toggle" type="button" aria-expanded="false" aria-controls="usage-body">
+          <span class="usage-toggle-title">Usage statistics</span>
+          <span id="usage-today" class="usage-today muted"></span>
+          <svg id="usage-chevron" class="usage-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div id="usage-body" hidden>
+          <div class="usage-controls">
+            <label>Period
+              <select id="usage-period">
+                <option value="since_model_load">Since last model load</option>
+                <option value="since_server_start">Since server start</option>
+                <option value="today">Today</option>
+                <option value="week">Week</option>
+                <option value="month">Month</option>
+                <option value="year">Year</option>
+                <option value="lifetime" selected>Lifetime</option>
+                <option value="custom">Custom range</option>
+              </select>
+            </label>
+            <label>Model
+              <select id="usage-model"><option value="">All models</option></select>
+            </label>
+            <label class="usage-custom">From <input id="usage-start" type="datetime-local"></label>
+            <label class="usage-custom">To <input id="usage-end" type="datetime-local"></label>
+            <button id="usage-custom-btn" class="small-button" type="button">Custom range</button>
+          </div>
+          <p id="usage-custom-error" class="hint usage-custom-error" hidden></p>
+          <div id="usage-totals" class="usage-totals"></div>
+          <div class="usage-chart-head">
+            <div class="usage-nav">
+              <button id="usage-prev" class="small-button" type="button" aria-label="Previous period">‹</button>
+              <button id="usage-now" class="small-button" type="button">Now</button>
+              <button id="usage-next" class="small-button" type="button" aria-label="Next period">›</button>
+              <span id="usage-range-label" class="muted"></span>
+            </div>
+            <label class="usage-metric">Metric
+              <select id="usage-metric">
+                <option value="tokens">Token usage</option>
+                <option value="gen_tps">Generation speed</option>
+                <option value="prefill_tps">Prefill speed</option>
+                <option value="hit_rate">Cache hit rate</option>
+                <option value="requests">Requests</option>
+                <option value="inference_seconds">Inference time (summed)</option>
+                <option value="busy_seconds">Busy time (overlap-free)</option>
+                <option value="electricity">Electricity cost (est.)</option>
+                <option value="api_cost">API cost (est.)</option>
+              </select>
+            </label>
+          </div>
+          <div id="usage-breadcrumb" class="usage-breadcrumb" hidden></div>
+          <div id="usage-legend" class="usage-legend" hidden></div>
+          <figure class="chart usage-chart-figure">
+            <canvas id="usage-chart" height="220"></canvas>
+          </figure>
+          <button id="usage-models-toggle" class="usage-models-toggle" type="button" aria-expanded="false" aria-controls="usage-models-body">
+            <span class="usage-models-heading">Model breakdown</span>
+            <span id="usage-models-count" class="usage-models-count muted"></span>
+            <svg id="usage-models-chevron" class="usage-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div id="usage-models-body" hidden>
+            <div id="usage-models" class="usage-models"></div>
+          </div>
+          <p id="usage-note" class="hint"></p>
+          <div id="usage-tooltip" class="usage-tooltip" hidden></div>
+        </div>
+      </div>
+
       <div id="tiles" class="tiles"></div>
 
       <div class="card">
@@ -123,6 +191,7 @@
         <div class="section-head"><h2>Cache</h2></div>
         <div id="cache-stats" class="cache-stats"></div>
       </div>
+
 
       <div class="card">
         <div class="section-head">

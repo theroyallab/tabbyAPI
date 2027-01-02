@@ -622,6 +622,41 @@ memory:
   # than cudaMallocAsync. Enable this to force the cudaMallocAsync backend instead.
   cuda_malloc_async: false
 
+# Persistent usage statistics on the status page. Recording is off by
+# default; when enabled, one aggregated row per finished request is written
+# to a local SQLite database (no prompts or responses are stored).
+statistics:
+  # Persist usage statistics across restarts and model loads (default: False).
+  enabled: false
+  # Database path (default: stats/usage.sqlite3 next to the server code).
+  # db_path:
+  # Average machine power draw in watts, for the estimated electricity cost.
+  # Both power_watts and electricity_price_per_kwh must be set; the
+  # electricity estimate is hidden until then.
+  # power_watts: 300
+  # Electricity price per kWh, for the estimated electricity cost.
+  # electricity_price_per_kwh: 0.35
+  # Hypothetical API prices per million tokens, for comparison only.
+  # All three must be set; the API cost estimate is hidden until then.
+  # No default prices are built in.
+  # api_price_input_per_million: 3.0
+  # api_price_cached_per_million: 0.3
+  # api_price_output_per_million: 15.0
+  # Per-model API prices, overriding the global api_price_* values for
+  # that model (all three fields required for the override to apply).
+  # api_prices:
+  #   some-model-name:
+  #     input_per_million: 1.0
+  #     cached_per_million: 0.1
+  #     output_per_million: 5.0
+  # Seconds between batched writes of buffered request records to the
+  # database (default: 5). Set to 0 for immediate persistence of
+  # every request. The dashboard always sees buffered records first.
+  # flush_interval_seconds: 5
+  # Flush early once this many records are pending (default: 1000).
+  # Set to 0 to flush only by interval.
+  # flush_max_records: 1000
+
 # Options for development and experimentation
 developer:
   # Skip Exllamav3 version check (default: False).

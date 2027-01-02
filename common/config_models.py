@@ -1052,6 +1052,105 @@ class MemoryConfig(BaseConfigModel):
     )
 
 
+class ApiPriceConfig(BaseConfigModel):
+    """Hypothetical API prices per million tokens for one model."""
+
+    input_per_million: Optional[float] = Field(None, ge=0)
+    cached_per_million: Optional[float] = Field(None, ge=0)
+    output_per_million: Optional[float] = Field(None, ge=0)
+
+
+class StatisticsConfig(BaseConfigModel):
+    """Persistent usage statistics shown on the status page.
+
+    Recording is off by default and only writes one aggregated row per
+    finished request, never per token and never any prompt or response text.
+    """
+
+    enabled: Optional[bool] = Field(
+        False,
+        description=(
+            "Persist usage statistics (token counts, cache hits, speeds) in a "
+            "local SQLite database so they survive restarts and model loads "
+            "(default: False)."
+        ),
+    )
+    db_path: Optional[str] = Field(
+        None,
+        description=(
+            "Path of the statistics database (default: stats/usage.sqlite3 "
+            "next to the server code)."
+        ),
+    )
+    power_watts: Optional[float] = Field(
+        None,
+        description=(
+            "Average power draw of the machine in watts, for the estimated "
+            "electricity cost. Estimates only; unset disables the estimate."
+        ),
+        ge=0,
+    )
+    electricity_price_per_kwh: Optional[float] = Field(
+        None,
+        description=(
+            "Electricity price per kWh, for the estimated electricity cost. "
+            "Estimates only; unset disables the estimate."
+        ),
+        ge=0,
+    )
+    api_price_input_per_million: Optional[float] = Field(
+        None,
+        description=(
+            "Hypothetical API price per million uncached input tokens, for "
+            "comparison only. No default price is built in."
+        ),
+        ge=0,
+    )
+    api_price_cached_per_million: Optional[float] = Field(
+        None,
+        description=(
+            "Hypothetical API price per million cached input tokens, for "
+            "comparison only. No default price is built in."
+        ),
+        ge=0,
+    )
+    api_price_output_per_million: Optional[float] = Field(
+        None,
+        description=(
+            "Hypothetical API price per million output tokens, for comparison "
+            "only. No default price is built in."
+        ),
+        ge=0,
+    )
+    api_prices: Optional[dict[str, ApiPriceConfig]] = Field(
+        None,
+        description=(
+            "Per-model hypothetical API prices (input_per_million, "
+            "cached_per_million, output_per_million), overriding the global "
+            "api_price_* values for that model. Comparison only."
+        ),
+    )
+    flush_interval_seconds: Optional[float] = Field(
+        5.0,
+        description=(
+            "Seconds between batched writes of buffered request records "
+            "to the statistics database (default: 5). Set to 0 for "
+            "immediate persistence of every request. The dashboard "
+            "always sees buffered records before they are flushed."
+        ),
+        ge=0,
+    )
+    flush_max_records: Optional[int] = Field(
+        1000,
+        description=(
+            "Flush buffered request records early once this many are "
+            "pending (default: 1000). Set to 0 to disable the count "
+            "trigger and flush only by interval."
+        ),
+        ge=0,
+    )
+
+
 class DeveloperConfig(BaseConfigModel):
     """Options for development and experimentation"""
 
@@ -1108,6 +1207,9 @@ class TabbyConfigModel(BaseModel):
     )
     developer: Optional[DeveloperConfig] = Field(
         default_factory=DeveloperConfig.model_construct,
+    )
+    statistics: Optional[StatisticsConfig] = Field(
+        default_factory=StatisticsConfig.model_construct,
     )
 
     model_config = ConfigDict(validate_assignment=True, protected_namespaces=())

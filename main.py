@@ -21,6 +21,8 @@ from common.optional_dependencies import check_package_version, dependencies
 from common.signals import signal_handler
 from common.status_display import status_display
 from common.tabby_config import config
+from common.usage_stats import apply_config as apply_usage_stats_config
+from common.usage_stats import usage_stats
 
 
 async def entrypoint_async():
@@ -28,6 +30,9 @@ async def entrypoint_async():
     from endpoints.server import start_api
 
     """Async entry function for program startup"""
+
+    apply_usage_stats_config()
+    usage_stats.start_server()
 
     host = config.network.host
     port = config.network.port
@@ -139,6 +144,8 @@ async def entrypoint_async():
 
     if model.embeddings_container:
         await model.unload_embedding_model()
+
+    usage_stats.close()
 
 
 def entrypoint(

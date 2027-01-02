@@ -26,6 +26,7 @@ from common.health import HealthManager
 from common.optional_dependencies import package_version_info
 from common.status_display import job_text_enabled, status_display
 from common.metrics import MetricsManager
+from common.usage_stats import estimate_costs, usage_stats
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
 from endpoints.core.types.auth import AuthPermissionResponse
 from endpoints.core.types.download import DownloadRequest, DownloadResponse
@@ -62,6 +63,7 @@ from endpoints.core.types.status import (
     StatusJobText,
     StatusResponse,
 )
+from endpoints.core.types.usage_stats import UsageSeriesPoint, UsageStatsResponse, UsageTotals
 from endpoints.core.types.template import TemplateList, TemplateSwitchRequest
 from endpoints.core.types.token import (
     TokenDecodeRequest,
@@ -403,6 +405,96 @@ async def server_status(request: Request) -> StatusResponse:
             job["can_cancel"] = False
 
     return StatusResponse(**snapshot)
+
+
+@router.get("/v1/usage-stats", dependencies=[Depends(check_api_key)])
+async def usage_statistics(
+    period: str = "lifetime",
+    model: Optional[str] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    granularity: Optional[str] = None,
+) -> UsageStatsResponse:
+    """Persistent usage statistics, aggregated from hourly buckets.
+
+    Any API key can read them. Periods: lifetime, since_server_start,
+    since_model_load, today, week, month, year, or a custom range given
+    with start and end (epoch seconds). The model filter selects one
+    model or, when omitted, all models together. Cost figures are
+    estimates from the configured prices in config.yml.
+    """
+    if period not in {
+        "lifetime",
+        "since_server_start",
+        "since_model_load",
+        "today",
+        "week",
+        "month",
+        "year",
+        "custom",
+    }:
+        raise HTTPException(400, f"Unknown period: {period}")
+    if period == "custom" and (start is None or end is None or end <= start):
+        raise HTTPException(400, "Custom periods need start and end in epoch seconds")
+    if granularity not in (None, "hour", "day", "week", "month", "quarter", "year"):
+        raise HTTPException(400, f"Unknown granularity: {granularity}")
+
+    totals = usage_stats.query(period, model, start, end)
+    series = usage_stats.series(period, model, start, end, granularity)
+    stats_cfg = config.statistics
+    if model:
+        costs = estimate_costs(totals, stats_cfg, model)
+    elif period == "since_model_load":
+        # Unfiltered totals use only the latest model session; price
+        # exactly that session (never other models' latest sessions)
+        latest = usage_stats.latest_model_session_model()
+        costs = estimate_costs(totals, stats_cfg, latest)
+    else:
+        # Price each model's share with its own override, then sum.
+        # Models without a configured price set contribute None and
+        # are skipped; if none is configured the total stays None.
+        api_total = 0.0
+        api_configured = False
+        for name in usage_stats.models_for_period(period, start, end):
+            cost = estimate_costs(usage_stats.query(period, name, start, end), stats_cfg, name)[
+                "api_cost"
+            ]
+            if cost is not None:
+                api_total += cost
+                api_configured = True
+        costs = estimate_costs(totals, stats_cfg)
+        costs["api_cost"] = api_total if api_configured else None
+    totals.update(costs)
+    totals["enabled"] = usage_stats.enabled
+    totals["period"] = period
+    totals["model"] = model
+
+    return UsageStatsResponse(
+        totals=UsageTotals(**totals),
+        series=[UsageSeriesPoint(**point) for point in series],
+        granularity=granularity or _default_granularity(period),
+        cost_settings={
+            "power_watts": stats_cfg.power_watts,
+            "electricity_price_per_kwh": stats_cfg.electricity_price_per_kwh,
+            "api_price_input_per_million": stats_cfg.api_price_input_per_million,
+            "api_price_cached_per_million": stats_cfg.api_price_cached_per_million,
+            "api_price_output_per_million": stats_cfg.api_price_output_per_million,
+            "api_prices": {
+                name: {
+                    "input_per_million": entry.input_per_million,
+                    "cached_per_million": entry.cached_per_million,
+                    "output_per_million": entry.output_per_million,
+                }
+                for name, entry in (stats_cfg.api_prices or {}).items()
+            },
+        },
+        models=usage_stats.models_in_period(period, model, start, end),
+        first_record=usage_stats.first_record(),
+    )
+
+
+def _default_granularity(period: str) -> str:
+    return {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(period, "day")
 
 
 @router.get("/v1/status/jobs/{request_id}", dependencies=[Depends(check_admin_key)])

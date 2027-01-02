@@ -20,6 +20,20 @@ import {
   sseData,
   takeKeyFromLink,
 } from "./shared.js";
+import {
+  derivedMetrics,
+  drillTarget,
+  fmtAxis,
+  fmtCount,
+  fmtDuration as fmtDurationShared,
+  granularityForSpan,
+  intervalCosts,
+  intervalLabel,
+  intervalSequence,
+  intervalTitle,
+  niceTicks,
+  thinStride,
+} from "./usage_chart.js";
 
 const POLL_INTERVAL = 500;
 const HIDDEN_POLL_INTERVAL = 5000;
@@ -62,6 +76,22 @@ const state = {
   lastCounters: null,
   // The job shown in the inspector: {id, text, length, finished, prompt}
   inspect: null,
+  // Persistent usage statistics: last fetch, and the selected period/model
+  usage: null,
+  usageFetchedAt: -Infinity,
+  usagePeriod: "lifetime",
+  usageModel: "",
+  usageCustom: null,
+  usageLastCustom: null,
+  usageLastPeriod: "lifetime",
+  // Chart view: {kind: "period"|"custom"|"drill", period, start, end,
+  // granularity, metric, hidden: Set of token series, back: []}
+  usageView: null,
+  // Collapsible card state, persisted in local storage; default collapsed
+  usageExpanded: load("usage-expanded", false),
+  // Model breakdown collapses independently of the card; default collapsed
+  usageModelsExpanded: load("usage-models-expanded", false),
+  usageTodayFetchedAt: -Infinity,
 };
 
 // Shared with the chat client, which used to load models itself
@@ -77,14 +107,6 @@ const edits = new Map();
 // ---------------------------------------------------------------------------
 // Formatting
 
-function fmtCount(n) {
-  if (n === null || n === undefined) return "–";
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e4) return `${(n / 1e3).toFixed(1)}k`;
-  return n.toLocaleString();
-}
-
 function fmtRate(r) {
   if (r === null || r === undefined) return "–";
   return r >= 100 ? Math.round(r).toLocaleString() : r.toFixed(1);
@@ -92,10 +114,7 @@ function fmtRate(r) {
 
 function fmtDuration(seconds) {
   if (seconds === null || seconds === undefined) return "";
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  return fmtDurationShared(seconds);
 }
 
 function fmtBytes(bytes) {
@@ -1227,6 +1246,8 @@ async function poll() {
       // A server that stopped keeping request text (restarted with the option off)
       if (state.inspect && data.job_text === false) closeInspector();
       renderLive();
+      if (state.usageExpanded) fetchUsage();
+      fetchUsageCollapsed();
       if (state.inspect) await pollInspect();
     } catch (e) {
       setPollState(false, e.message);
@@ -1431,6 +1452,680 @@ function renderCache() {
     );
   }
   box.replaceChildren(...rows);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent usage statistics
+
+function usageTokens(n) {
+  // Short form with the exact value on hover
+  return el("span", { title: n.toLocaleString() }, fmtCount(n));
+}
+
+function usageStat(label, value, title) {
+  return el("div", { class: "usage-stat", title: title || "" },
+    el("div", { class: "usage-stat-value" }, value),
+    el("div", { class: "usage-stat-label" }, label));
+}
+
+function usageViewParams() {
+  const view = state.usageView;
+  const params = new URLSearchParams();
+  if (view.kind === "custom" || view.kind === "drill") {
+    params.set("period", "custom");
+    params.set("start", String(Math.floor(view.start / 1000)));
+    params.set("end", String(Math.floor(view.end / 1000)));
+    if (view.granularity) params.set("granularity", view.granularity);
+  } else {
+    params.set("period", view.period);
+    if (view.granularity) params.set("granularity", view.granularity);
+  }
+  if (state.usageModel) params.set("model", state.usageModel);
+  return params;
+}
+
+function usageBaseView() {
+  // Preserve the selected metric across period/model resets
+  const metric = state.usageView?.metric || $("usage-metric")?.value || "tokens";
+  if (state.usageCustom) {
+    return {
+      kind: "custom",
+      start: new Date(state.usageCustom.start).getTime(),
+      end: new Date(state.usageCustom.end).getTime(),
+      granularity: granularityForSpan(new Date(state.usageCustom.end) - new Date(state.usageCustom.start)),
+      metric,
+      hidden: new Set(),
+      back: [],
+    };
+  }
+  // Ask for an explicit granularity so the client and the server always
+  // agree, even on server versions that pick their own default
+  const periodGranularity = {
+    today: "hour",
+    week: "day",
+    month: "day",
+    year: "week",
+    since_server_start: "hour",
+    since_model_load: "hour",
+  }[state.usagePeriod];
+  return { kind: "period", period: state.usagePeriod, granularity: periodGranularity ?? null, metric, hidden: new Set(), back: [] };
+}
+
+async function fetchUsage(force = false) {
+  const now = performance.now();
+  if (!force && now - state.usageFetchedAt < 5000) return;
+  state.usageFetchedAt = now;
+  if (!state.permission || !state.usageExpanded) return;
+  if (!state.usageView) state.usageView = usageBaseView();
+  try {
+    const response = await api(`/v1/usage-stats?${usageViewParams()}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state.usage = await response.json();
+    renderUsage();
+  } catch (e) {
+    // Show a clear message instead of an empty card, and retry on the next poll
+    const box = $("usage-totals");
+    if (box && !state.usage) {
+      box.replaceChildren(el("span", { class: "muted" },
+        "Usage statistics are unavailable (the server may be an older version or recording is disabled)."));
+    }
+  }
+}
+
+function usageResetView() {
+  state.usageView = usageBaseView();
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function setUsageModelsExpanded(expanded) {
+  state.usageModelsExpanded = expanded;
+  save("usage-models-expanded", expanded);
+  $("usage-models-body").hidden = !expanded;
+  $("usage-models-toggle").setAttribute("aria-expanded", String(expanded));
+}
+
+function setUsageExpanded(expanded) {
+  state.usageExpanded = expanded;
+  save("usage-expanded", expanded);
+  $("usage-body").hidden = !expanded;
+  $("usage-toggle").setAttribute("aria-expanded", String(expanded));
+  if (expanded) {
+    state.usageFetchedAt = 0;
+    fetchUsage(true);
+  } else {
+    state.usageTodayFetchedAt = -Infinity;
+    fetchUsageCollapsed();
+  }
+}
+
+async function fetchUsageCollapsed() {
+  const now = performance.now();
+  if (now - state.usageTodayFetchedAt < 30000) return;
+  state.usageTodayFetchedAt = now;
+  if (!state.permission) return;
+  try {
+    const params = new URLSearchParams({ period: "today" });
+    if (state.usageModel) params.set("model", state.usageModel);
+    const data = await (await api(`/v1/usage-stats?${params}`)).json();
+    if (!data.totals?.enabled) {
+      $("usage-today").textContent = "disabled in config.yml";
+      return;
+    }
+    $("usage-today").textContent = `today: ${fmtCount(data.totals.total_tokens)} tokens`;
+  } catch (e) {
+    // Keep the last summary; the poll loop retries
+  }
+}
+
+function renderUsage() {
+  const box = $("usage-totals");
+  const modelsBox = $("usage-models");
+  const note = $("usage-note");
+  const data = state.usage;
+  if (!data) {
+    box.replaceChildren(el("span", { class: "muted" }, "Loading…"));
+    return;
+  }
+  const t = data.totals;
+  if (!t) {
+    box.replaceChildren(el("span", { class: "muted" },
+      "Usage statistics are unavailable from this server version. Update TabbyAPI to see them."));
+    return;
+  }
+  if (!t.enabled) {
+    box.replaceChildren(el("span", { class: "muted" },
+      "Enable statistics.enabled in config.yml to record persistent usage statistics."));
+    modelsBox.replaceChildren();
+    note.textContent = "";
+    return;
+  }
+  const hit = t.hit_rate === null || t.hit_rate === undefined ? "–" : `${Math.round(t.hit_rate * 100)}%`;
+  box.replaceChildren(
+    usageStat("Completed", fmtCount(t.requests), `${t.requests.toLocaleString()} completed requests`),
+    usageStat("Failed", fmtCount(t.failed), `${t.failed.toLocaleString()} failed requests`),
+    usageStat("Aborted", fmtCount(t.aborted), `${t.aborted.toLocaleString()} aborted requests`),
+    usageStat("Input", usageTokens(t.input_tokens), `${t.input_tokens.toLocaleString()} input tokens`),
+    usageStat("Cached (VRAM)", usageTokens(t.cached_vram), `${t.cached_vram.toLocaleString()} cached input tokens from VRAM`),
+    usageStat("Cached (RAM)", usageTokens(t.cached_ram), `${t.cached_ram.toLocaleString()} cached input tokens from system memory`),
+    usageStat("Cached (disk)", usageTokens(t.cached_disk), `${t.cached_disk.toLocaleString()} cached input tokens from disk`),
+    usageStat("Cached total", usageTokens(t.cached_total), `${t.cached_total.toLocaleString()} cached input tokens`),
+    usageStat("Uncached", usageTokens(t.uncached), `${t.uncached.toLocaleString()} input tokens processed`),
+    usageStat("Recomputed", usageTokens(t.recomputed_prefill || 0), `${(t.recomputed_prefill || 0).toLocaleString()} prefill tokens recomputed by requeue rounds after eviction`),
+    usageStat("Output", usageTokens(t.output_tokens), `${t.output_tokens.toLocaleString()} output tokens`),
+    usageStat("Total", usageTokens(t.total_tokens), `${t.total_tokens.toLocaleString()} input + output tokens`),
+    usageStat("Cache hit rate", hit, "Cached input over all input, from cumulative counts"),
+    usageStat("Prefill", t.prefill_tps === null ? "–" : `${fmtRate(t.prefill_tps)} T/s`, "Uncached input per second, cumulative"),
+    usageStat("Generation", t.gen_tps === null ? "–" : `${fmtRate(t.gen_tps)} T/s`, "Output tokens per second, cumulative"),
+  );
+  const costs = [];
+  if (t.electricity_cost !== null && t.electricity_cost !== undefined) {
+    costs.push(`Estimated electricity: ${t.electricity_cost.toFixed(2)} (est. ${t.electricity_kwh.toFixed(3)} kWh busy time)`);
+  }
+  if (t.api_cost !== null && t.api_cost !== undefined) {
+    costs.push(`Hypothetical API cost: ${t.api_cost.toFixed(2)} at the configured prices`);
+  }
+  note.textContent = costs.length ? costs.join(" · ") + " — estimates only." : "";
+  // Hide cost metric options until the matching prices are configured
+  const cs = usageCostSettings(data);
+  const electricityConfigured = cs.power_watts != null && cs.electricity_price_per_kwh != null;
+  const apiConfigured = cs.api_price_input_per_million != null
+    && cs.api_price_cached_per_million != null && cs.api_price_output_per_million != null;
+  const metricSelect = $("usage-metric");
+  for (const option of metricSelect.options) {
+    if (option.value === "electricity") option.hidden = !electricityConfigured;
+    if (option.value === "api_cost") option.hidden = !apiConfigured;
+  }
+  if ((metricSelect.value === "electricity" && !electricityConfigured)
+    || (metricSelect.value === "api_cost" && !apiConfigured)) {
+    metricSelect.value = "tokens";
+    if (state.usageView) state.usageView.metric = "tokens";
+  }
+  renderUsageChart(data);
+  const modelRows = (data.models || []).map((m) =>
+    el("div", { class: "usage-model-row" },
+      el("span", { class: "usage-model-name" }, m.model),
+      el("span", {}, `${m.loads.toLocaleString()} loads`),
+      el("span", {}, `loaded ${fmtDuration(m.loaded_seconds)}`),
+      el("span", {}, `inference ${fmtDuration(m.inference_seconds)}`),
+      el("span", {}, `busy ${fmtDuration(m.busy_seconds ?? 0)}`),
+      el("span", {}, `${fmtCount(m.input_tokens)} in / ${fmtCount(m.output_tokens)} out`),
+      el("span", {}, m.prefill_tps === null ? "–" : `${fmtRate(m.prefill_tps)} T/s prefill`),
+      el("span", {}, m.gen_tps === null ? "–" : `${fmtRate(m.gen_tps)} T/s gen`),
+    ));
+  modelsBox.replaceChildren(
+    ...(modelRows.length ? modelRows : [
+      el("span", { class: "muted" }, "No model activity in the selected period."),
+    ]),
+  );
+  // The breakdown header always shows how many models the current
+  // period and filter produced, even while collapsed
+  $("usage-models-count").textContent = modelRows.length
+    ? `${modelRows.length.toLocaleString()} model${modelRows.length === 1 ? "" : "s"}`
+    : "";
+  // Keep the model filter in sync with what the server knows about
+  const select = $("usage-model");
+  const wanted = new Set(["", ...(data.models || []).map((m) => m.model)]);
+  if (state.usageModel) wanted.add(state.usageModel);
+  if (select.options.length !== wanted.size || [...select.options].some((o) => !wanted.has(o.value))) {
+    select.replaceChildren(
+      el("option", { value: "" }, "All models"),
+      ...[...wanted].filter((v) => v).map((v) => el("option", { value: v }, v)),
+    );
+    select.value = state.usageModel;
+  }
+}
+
+const USAGE_SERIES = [
+  { key: "cached_vram", label: "Cached VRAM", color: "#2563eb" },
+  { key: "cached_ram", label: "Cached RAM", color: "#7c3aed" },
+  { key: "cached_disk", label: "Cached SSD", color: "#9ca3af" },
+  { key: "uncached", label: "Uncached input", color: "#ea580c" },
+  { key: "output_tokens", label: "Output", color: "#16a34a" },
+];
+
+function usageCostSettings(data) {
+  const cs = data.cost_settings || {};
+  const override = state.usageModel ? cs.api_prices?.[state.usageModel] : null;
+  return {
+    power_watts: cs.power_watts,
+    electricity_price_per_kwh: cs.electricity_price_per_kwh,
+    api_price_input_per_million: override?.input_per_million ?? cs.api_price_input_per_million,
+    api_price_cached_per_million: override?.cached_per_million ?? cs.api_price_cached_per_million,
+    api_price_output_per_million: override?.output_per_million ?? cs.api_price_output_per_million,
+  };
+}
+
+function usageMetricValue(p, metric, settings) {
+  const d = derivedMetrics(p);
+  switch (metric) {
+    case "tokens": return p.total_tokens || 0;
+    case "gen_tps": return d.genTps ?? 0;
+    case "prefill_tps": return d.prefillTps ?? 0;
+    case "hit_rate": return d.hitRate ?? 0;
+    case "requests": return d.requests;
+    case "inference_seconds": return d.inferenceSeconds;
+    case "busy_seconds": return p.busy_seconds ?? d.inferenceSeconds;
+    case "electricity": return intervalCosts(p, settings)?.electricity ?? 0;
+    case "api_cost": return intervalCosts(p, settings)?.api ?? 0;
+    default: return 0;
+  }
+}
+
+function syncUsageNav() {
+  // Lifetime always spans first record to now, so shifting or
+  // resetting would only produce meaningless ranges; disable the
+  // navigation controls for it and re-enable them otherwise
+  const lifetime = state.usageView?.kind === "period" && state.usageView.period === "lifetime";
+  for (const id of ["usage-prev", "usage-next", "usage-now"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = lifetime;
+    el.title = lifetime ? "Lifetime always covers all recorded data" : "";
+  }
+}
+
+function renderUsageChart(data) {
+  const canvas = $("usage-chart");
+  const view = state.usageView;
+  if (!canvas || !view) return;
+  syncUsageNav();
+  if (view.kind === "period" && view.period === "lifetime" && !view.granularity && data.first_record) {
+    // Dynamic lifetime resolution from the recorded span
+    view.granularity = granularityForSpan(Date.now() - data.first_record * 1000);
+    state.usageFetchedAt = 0;
+    fetchUsage(true);
+    return;
+  }
+  const granularity = view.granularity || data.granularity || "day";
+  const metric = view.metric || "tokens";
+  if ($("usage-metric").value !== metric) $("usage-metric").value = metric;
+  const settings = usageCostSettings(data);
+  const byStart = new Map((data.series || []).map((p) => [p.bucket_start, p]));
+  const nowSec = Math.floor(Date.now() / 1000);
+  let intervals;
+  if (data.first_record === null || data.first_record === undefined) {
+    // No records at all: show an empty state instead of inventing
+    // intervals from the Unix epoch
+    intervals = [];
+  } else if (view.kind === "period") {
+    const t = data.totals;
+    // Lifetime starts at epoch 0; never draw intervals before the first record
+    const from = Math.max(Math.floor(t.period_start), Math.floor(data.first_record));
+    intervals = intervalSequence(from, Math.floor(t.period_end), granularity);
+  } else {
+    intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
+  }
+  const firstRecord = data.first_record;
+  const rows = intervals.map((iv) => ({
+    ...iv,
+    point: byStart.get(iv.start) || null,
+    future: iv.start >= nowSec,
+    // Unrecorded only when the whole interval ends at or before the
+    // first record; the interval containing the first record must
+    // draw its bar (iv.start can precede firstRecord by alignment)
+    unrecorded: firstRecord !== null && firstRecord !== undefined && iv.end <= firstRecord,
+  }));
+  // Legend (token view only)
+  const legend = $("usage-legend");
+  if (metric === "tokens") {
+    legend.hidden = false;
+    legend.replaceChildren(
+      ...USAGE_SERIES.map((s) =>
+        el("button", {
+          type: "button",
+          class: "usage-legend-item" + (view.hidden.has(s.key) ? " off" : ""),
+          title: view.hidden.has(s.key) ? `Show ${s.label}` : `Hide ${s.label}`,
+          onclick: () => {
+            if (view.hidden.has(s.key)) view.hidden.delete(s.key);
+            else view.hidden.add(s.key);
+            renderUsageChart(data);
+          },
+        },
+          el("span", { class: "usage-legend-swatch", style: `background:${s.color}` }),
+          s.label,
+        ),
+      ),
+    );
+  } else {
+    legend.hidden = true;
+  }
+  // Range label and breadcrumb
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  $("usage-range-label").textContent = first && last
+    ? `${intervalTitle(first.start, granularity)}${first.start !== last.start ? ` – ${intervalTitle(last.start, granularity)}` : ""}`
+    : (data.first_record === null || data.first_record === undefined ? "No data yet" : "");
+  const crumb = $("usage-breadcrumb");
+  if (view.back.length) {
+    crumb.hidden = false;
+    crumb.replaceChildren(
+      el("button", { type: "button", class: "link-button", onclick: usageChartBack }, "← Back"),
+      el("span", { class: "muted" }, ` · ${view.back.length} level${view.back.length === 1 ? "" : "s"} back`),
+    );
+  } else {
+    crumb.hidden = true;
+  }
+  drawUsageBars(canvas, rows, granularity, metric, settings, view, data);
+}
+
+function drawUsageBars(canvas, rows, granularity, metric, settings, view, data) {
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const pad = { left: 52, right: 10, top: 10, bottom: 26 };
+  if (rows.length === 0) {
+    ctx.fillStyle = cssVar("--fg-muted", "#888");
+    ctx.font = `13px ${cssVar("--sans", "sans-serif")}`;
+    ctx.textAlign = "center";
+    ctx.fillText("No data yet", width / 2, height / 2);
+    canvas._usageRows = rows;
+    canvas._usageGeometry = { pad, slot: 0, barW: 0, granularity, metric, settings, view, data };
+    return;
+  }
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const slot = rows.length ? plotW / rows.length : plotW;
+  const barW = Math.min(36, Math.max(2, slot * 0.72));
+  const values = rows.map((r) => (r.point ? usageMetricValue(r.point, metric, settings) : 0));
+  const peak = Math.max(1, ...values);
+  const { ticks, top } = niceTicks(peak, 4);
+  const y = (v) => pad.top + plotH * (1 - v / top);
+  const fg = cssVar("--fg", "#111");
+  const muted = cssVar("--fg-muted", "#888");
+  const border = cssVar("--border", "rgba(0,0,0,0.12)");
+  ctx.font = `11px ${cssVar("--sans", "sans-serif")}`;
+  for (const tick of ticks) {
+    const yy = y(tick);
+    ctx.strokeStyle = border;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, yy);
+    ctx.lineTo(pad.left + plotW, yy);
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.textAlign = "right";
+      ctx.fillText(fmtAxis(tick, metric), pad.left - 6, yy + 4);
+  }
+  ctx.textAlign = "center";
+  const stride = thinStride(rows.length, Math.max(4, Math.floor(plotW / 56)));
+  rows.forEach((row, i) => {
+    const x = pad.left + i * slot + (slot - barW) / 2;
+    const base = pad.top + plotH;
+    if (row.future) {
+      ctx.strokeStyle = muted;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(x, y(0), barW, 1);
+      ctx.setLineDash([]);
+    } else if (row.unrecorded) {
+      ctx.fillStyle = muted;
+      ctx.globalAlpha = 0.18;
+      ctx.fillRect(x, base - 3, barW, 3);
+      ctx.globalAlpha = 1;
+    } else if (!row.point) {
+      ctx.strokeStyle = border;
+      ctx.strokeRect(x, base - 3, barW, 3);
+    } else if (metric === "tokens") {
+      let cursor = base;
+      for (const s of USAGE_SERIES) {
+        if (view.hidden.has(s.key)) continue;
+        const h = (row.point[s.key] || 0) / top * plotH;
+        if (h <= 0) continue;
+        const topEdge = cursor - h;
+        ctx.fillStyle = s.color;
+        if (s === USAGE_SERIES[USAGE_SERIES.length - 1] || USAGE_SERIES.slice(USAGE_SERIES.indexOf(s) + 1).every((later) => view.hidden.has(later.key) || !(row.point[later.key] || 0))) {
+          roundBarTop(ctx, x, topEdge, barW, h, Math.min(4, barW / 2));
+        } else {
+          ctx.fillRect(x, topEdge, barW, h);
+        }
+        cursor = topEdge;
+      }
+    } else {
+      const v = usageMetricValue(row.point, metric, settings);
+      ctx.fillStyle = cssVar("--accent", "#c2410c");
+      roundBarTop(ctx, x, y(v), barW, base - y(v), Math.min(4, barW / 2));
+    }
+    if (i % stride === 0) {
+      ctx.fillStyle = muted;
+      ctx.fillText(intervalLabel(row.start, granularity), x + barW / 2, base + 16);
+    }
+  });
+  canvas._usageRows = rows;
+  canvas._usageGeometry = { pad, slot, barW, granularity, metric, settings, view, data };
+}
+
+function roundBarTop(ctx, x, top, w, h, r) {
+  if (h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x, top + h);
+  ctx.lineTo(x, top + r);
+  ctx.arcTo(x, top, x + r, top, r);
+  ctx.lineTo(x + w - r, top);
+  ctx.arcTo(x + w, top, x + w, top + r, r);
+  ctx.lineTo(x + w, top + h);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function usageChartBack() {
+  const view = state.usageView;
+  const prev = view.back.pop();
+  if (!prev) return;
+  state.usageView = prev;
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function usageDrill(row) {
+  const view = state.usageView;
+  const finer = drillTarget(view.granularity || "day");
+  if (!finer) return;
+  const parent = { ...view, back: [...view.back, view] };
+  state.usageView = {
+    kind: "drill",
+    start: row.start * 1000,
+    end: row.end * 1000,
+    granularity: finer,
+    metric: view.metric,
+    hidden: view.hidden,
+    back: parent.back,
+  };
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
+}
+
+function usageShowTooltip(canvas, row, event) {
+  const tip = $("usage-tooltip");
+  const geo = canvas._usageGeometry;
+  if (!row || !row.point) {
+    tip.hidden = true;
+    return;
+  }
+  const p = row.point;
+  const d = derivedMetrics(p);
+  const costs = intervalCosts(p, geo.settings);
+  const fmt = (n) => n.toLocaleString();
+  const rows = [
+    ["Total tokens", fmt(p.total_tokens || 0)],
+    ["Input", fmt(p.input_tokens || 0)],
+    ["Cached VRAM", fmt(p.cached_vram || 0)],
+    ["Cached RAM", fmt(p.cached_ram || 0)],
+    ["Cached SSD", fmt(p.cached_disk || 0)],
+    ["Uncached", fmt(p.uncached || 0)],
+    ["Output", fmt(p.output_tokens || 0)],
+    ["Recomputed", fmt(p.recomputed_prefill || 0)],
+    ["Cache hit rate", d.hitRate === null ? "–" : `${Math.round(d.hitRate * 100)}%`],
+    ["Requests", `${fmt(p.requests || 0)} completed · ${fmt(p.failed || 0)} failed · ${fmt(p.aborted || 0)} aborted`],
+    ["Prefill", d.prefillTps === null ? "–" : `${fmtRate(d.prefillTps)} T/s`],
+    ["Generation", d.genTps === null ? "–" : `${fmtRate(d.genTps)} T/s`],
+    ["Inference time (summed)", fmtDurationShared(d.inferenceSeconds)],
+    ["Busy time (overlap-free)", fmtDurationShared(p.busy_seconds ?? d.inferenceSeconds)],
+  ];
+  if (costs?.electricity != null) {
+    rows.push(["Electricity (est.)", `${costs.electricity.toFixed(2)} (${costs.kwh.toFixed(3)} kWh)`]);
+  }
+  if (costs?.api != null) {
+    rows.push(["API cost (est.)", costs.api.toFixed(2)]);
+  }
+  tip.replaceChildren(
+    el("div", { class: "usage-tooltip-title" }, intervalTitle(row.start, geo.granularity)),
+    el("dl", { class: "usage-tooltip-rows" },
+      ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+  );
+  tip.hidden = false;
+  const card = canvas.closest(".card");
+  const cardRect = card.getBoundingClientRect();
+  const canvasRect = canvas.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  let left = canvasRect.left - cardRect.left + (event?.clientX ? event.clientX - cardRect.left : canvasRect.width / 2);
+  // Prefer above the chart, but flip below when there is no room
+  // above (avoids covering the period/model controls)
+  const above = canvasRect.top - cardRect.top - tipRect.height - 8;
+  const below = canvasRect.bottom - cardRect.top + 8;
+  let top = above >= 4 ? above
+    : Math.min(below, cardRect.height - tipRect.height - 4);
+  left = Math.max(4, Math.min(left - tipRect.width / 2, cardRect.width - tipRect.width - 4));
+  top = Math.max(4, top);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function usageCanvasEvent(event) {
+  const canvas = $("usage-chart");
+  const geo = canvas._usageGeometry;
+  if (!geo || !canvas._usageRows) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX ?? event.touches?.[0]?.clientX ?? 0) - rect.left;
+  const y = (event.clientY ?? event.touches?.[0]?.clientY ?? 0) - rect.top;
+  const index = Math.floor((x - geo.pad.left) / geo.slot);
+  const row = canvas._usageRows[index];
+  if (!row || y < geo.pad.top || y > geo.pad.top + (canvas.clientHeight - geo.pad.top - geo.pad.bottom)) {
+    $("usage-tooltip").hidden = true;
+    return;
+  }
+  usageShowTooltip(canvas, row, event);
+}
+
+function usageCanvasClick(event) {
+  const canvas = $("usage-chart");
+  const geo = canvas._usageGeometry;
+  if (!geo || !canvas._usageRows) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX ?? event.touches?.[0]?.clientX ?? 0) - rect.left;
+  const index = Math.floor((x - geo.pad.left) / geo.slot);
+  const row = canvas._usageRows[index];
+  if (row && row.point) usageDrill(row);
+}
+
+function usageShowCustomError(message) {
+  const error = $("usage-custom-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+function usageApplyCustom() {
+  const start = $("usage-start").value;
+  const end = $("usage-end").value;
+  if (!start || !end || new Date(end) <= new Date(start)) {
+    usageShowCustomError("Pick a start date before the end date for a custom range.");
+    return false;
+  }
+  state.usageCustom = { start, end };
+  state.usageLastCustom = { start, end };
+  state.usagePeriod = "custom";
+  $("usage-period").value = "custom";
+  usageShowCustomError("");
+  usageResetView();
+  return true;
+}
+
+function bindUsageControls() {
+  $("usage-toggle").addEventListener("click", () => setUsageExpanded(!state.usageExpanded));
+  $("usage-body").hidden = !state.usageExpanded;
+  $("usage-toggle").setAttribute("aria-expanded", String(state.usageExpanded));
+  $("usage-models-toggle").addEventListener("click", () => setUsageModelsExpanded(!state.usageModelsExpanded));
+  $("usage-models-body").hidden = !state.usageModelsExpanded;
+  $("usage-models-toggle").setAttribute("aria-expanded", String(state.usageModelsExpanded));
+  $("usage-period").addEventListener("change", (e) => {
+    if (e.target.value === "custom") {
+      if (state.usageLastCustom) {
+        $("usage-start").value = state.usageLastCustom.start;
+        $("usage-end").value = state.usageLastCustom.end;
+      }
+      if (!usageApplyCustom()) {
+        // Keep the previously active period when no valid range is set
+        $("usage-period").value = state.usagePeriod;
+      }
+      return;
+    }
+    state.usagePeriod = e.target.value;
+    state.usageLastPeriod = e.target.value;
+    state.usageCustom = null;
+    usageShowCustomError("");
+    usageResetView();
+  });
+  $("usage-model").addEventListener("change", (e) => {
+    state.usageModel = e.target.value;
+    usageResetView();
+  });
+  $("usage-custom-btn").addEventListener("click", usageApplyCustom);
+  $("usage-metric").addEventListener("change", (e) => {
+    if (state.usageView) state.usageView.metric = e.target.value;
+    if (state.usage) renderUsageChart(state.usage);
+  });
+  $("usage-prev").addEventListener("click", () => usageShift(-1));
+  $("usage-next").addEventListener("click", () => usageShift(1));
+  $("usage-now").addEventListener("click", () => {
+    if (state.usagePeriod === "custom") {
+      state.usagePeriod = state.usageLastPeriod;
+      $("usage-period").value = state.usagePeriod;
+      usageShowCustomError("");
+    }
+    state.usageCustom = null;
+    usageResetView();
+  });
+  // Lifetime is always first-record-to-now: navigation is disabled
+  // for it and re-enabled for every other period (see renderUsageChart)
+  syncUsageNav();
+  const canvas = $("usage-chart");
+  canvas.addEventListener("mousemove", (e) => usageCanvasEvent(e));
+  canvas.addEventListener("touchstart", (e) => usageCanvasEvent(e), { passive: true });
+  canvas.addEventListener("mouseleave", () => { $("usage-tooltip").hidden = true; });
+  canvas.addEventListener("click", usageCanvasClick);
+}
+
+function usageShift(direction) {
+  const view = state.usageView;
+  // Lifetime always spans first record to now; shifting would invent
+  // ranges before the first record or far in the future
+  if (view.kind === "period" && view.period === "lifetime") return;
+  if (view.kind === "period" && state.usage?.totals) {
+    // Previous/next instance of the same period (previous day, week, …)
+    const start = state.usage.totals.period_start * 1000;
+    const end = state.usage.totals.period_end * 1000;
+    const span = end - start;
+    state.usageView = {
+      kind: "custom",
+      start: start + direction * span,
+      end: end + direction * span,
+      granularity: state.usage.granularity || view.granularity || "day",
+      metric: view.metric,
+      hidden: view.hidden,
+      back: view.back,
+    };
+  } else {
+    const span = view.end - view.start;
+    state.usageView = { ...view, start: view.start + direction * span, end: view.end + direction * span };
+  }
+  state.usageFetchedAt = 0;
+  fetchUsage(true);
 }
 
 function jobProgress(job) {
@@ -1799,6 +2494,7 @@ async function init() {
   takeKeyFromLink();
   applyTheme();
   bindEvents();
+  bindUsageControls();
   renderModelInfo();
   renderLive();
   await connect();
