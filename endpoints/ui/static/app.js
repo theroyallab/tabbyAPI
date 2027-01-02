@@ -864,6 +864,11 @@ function statsText(msg) {
     if (cached) prompt += ` (${cached} cached)`;
     if (u.prompt_tokens_per_sec != null) prompt += ` @ ${fmt(u.prompt_tokens_per_sec)} tok/s`;
     parts.push(prompt);
+  } else if (msg.timings) {
+    const t = msg.timings;
+    let gen = `${t.predicted_n} tok`;
+    if (t.predicted_per_second != null) gen += ` @ ${fmt(t.predicted_per_second)} tok/s`;
+    parts.push(gen);
   }
   if (msg.finish) parts.push(msg.finish);
   if (msg.model) parts.push(msg.model);
@@ -1131,6 +1136,7 @@ async function generate() {
       messages: await buildMessages({ ...s, messages: s.messages.slice(0, -1) }),
       stream: true,
       stream_options: { include_usage: true },
+      timings_per_token: true,
       ...samplerParams,
     };
     if (s.messages.some((m) => m.images?.length)) warnIfNoVision();
@@ -1156,6 +1162,7 @@ async function generate() {
         if (delta.content) msg.content += delta.content;
         if (choice.finish_reason) msg.finish = choice.finish_reason;
       }
+      if (chunk.timings) msg.timings = chunk.timings;
       if (chunk.usage) msg.usage = chunk.usage;
       queueLiveUpdate();
     }
@@ -1167,6 +1174,7 @@ async function generate() {
       if (e.status === 401) openConnectionDialog();
     }
   } finally {
+    delete msg.timings;
     if (msg.reasoning) {
       const gen = state.generating;
       const start = gen.reasoningStartedAt || gen.startedAt;
