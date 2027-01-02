@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from endpoints.OAI.utils.stream_parser import (
@@ -694,6 +695,68 @@ class Hy3ToolcallFormatTests(unittest.TestCase):
         self.assertEqual(calls[0].function.name, "get_weather")
         self.assertEqual(calls[0].function.arguments, '{"location": "Tokyo"}')
 
+    def test_missing_arg_value_does_not_crash_or_drop_sibling(self):
+        from endpoints.OAI.utils.tools import parse_toolcalls as dispatch_parse
+
+        text = (
+            "<tool_calls:opensource>"
+            "<tool_call:opensource>ok"
+            "<arg_key:opensource>x</arg_key:opensource>"
+            "<arg_value:opensource>1</arg_value:opensource>"
+            "</tool_call:opensource>"
+            "<tool_call:opensource>partial"
+            "<arg_key:opensource>y</arg_key:opensource>"
+            "</tool_call:opensource>"
+            "</tool_calls:opensource>"
+        )
+        calls = dispatch_parse(text, "hy3", param_types={"partial": {"y": "string"}})
+        self.assertEqual([c.function.name for c in calls], ["ok", "partial"])
+        self.assertEqual(calls[0].function.arguments, '{"x": 1}')
+        self.assertEqual(calls[1].function.arguments, "{}")
+
+    def test_orphan_value_and_consecutive_keys_do_not_shift(self):
+        calls = self.parse(
+            "<tool_calls:opensource>"
+            "<tool_call:opensource>f"
+            "<arg_key:opensource>a</arg_key:opensource>"
+            "<arg_value:opensource>1</arg_value:opensource>"
+            "<arg_value:opensource>orphan</arg_value:opensource>"
+            "<arg_key:opensource>dropped</arg_key:opensource>"
+            "<arg_key:opensource>b</arg_key:opensource>"
+            "<arg_value:opensource>2</arg_value:opensource>"
+            "</tool_call:opensource>"
+            "</tool_calls:opensource>"
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].function.arguments, '{"a": 1, "b": 2}')
+
+    def test_literal_arg_key_inside_value_is_preserved(self):
+        from endpoints.OAI.utils.tools import parse_toolcalls as dispatch_parse
+
+        text = (
+            "<tool_calls:opensource>"
+            "<tool_call:opensource>write_file"
+            "<arg_key:opensource>content</arg_key:opensource>"
+            "<arg_value:opensource>"
+            "example <arg_key:opensource>fake</arg_key:opensource>"
+            "</arg_value:opensource>"
+            "<arg_key:opensource>path</arg_key:opensource>"
+            "<arg_value:opensource>a.txt</arg_value:opensource>"
+            "</tool_call:opensource>"
+            "</tool_calls:opensource>"
+        )
+        calls = dispatch_parse(
+            text, "hy3", param_types={"write_file": {"content": "string", "path": "string"}}
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].function.arguments),
+            {
+                "content": "example <arg_key:opensource>fake</arg_key:opensource>",
+                "path": "a.txt",
+            },
+        )
+
 
 class LagunaToolcallFormatTests(unittest.TestCase):
     """
@@ -734,6 +797,32 @@ class LagunaToolcallFormatTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].function.name, "list_files")
         self.assertEqual(calls[0].function.arguments, "{}")
+
+    def test_missing_arg_value_and_literal_arg_key_inside_value(self):
+        from endpoints.OAI.utils.tools import parse_toolcalls as dispatch_parse
+
+        text = (
+            "<tool_call>write_file"
+            "<arg_key>content</arg_key>"
+            "<arg_value>a <arg_key>fake</arg_key> b</arg_value>"
+            "<arg_key>trailing</arg_key>"
+            "</tool_call>"
+            "<tool_call>extra"
+            "<arg_key>k</arg_key><arg_value>v</arg_value>"
+            "<arg_value>orphan</arg_value>"
+            "</tool_call>"
+        )
+        calls = dispatch_parse(
+            text,
+            "glm4_5",
+            param_types={"write_file": {"content": "string", "trailing": "string"}},
+        )
+        self.assertEqual([c.function.name for c in calls], ["write_file", "extra"])
+        self.assertEqual(
+            json.loads(calls[0].function.arguments),
+            {"content": "a <arg_key>fake</arg_key> b"},
+        )
+        self.assertEqual(json.loads(calls[1].function.arguments), {"k": "v"})
 
     def test_streamed_through_tag_parser(self):
         p = TagStreamParser(
