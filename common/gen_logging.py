@@ -55,10 +55,15 @@ def log_request_start(label: str, context_len: int, settings_text: str):
     logger.info(f"{label}: {context_len:,} prompt tokens · {settings_text}")
 
 
-def log_generation_params(label: str, **kwargs):
-    """Logs the full generation parameter dump to console (opt-in)."""
+def log_generation_params(label: str, params: BaseSamplerRequest, **kwargs):
+    """
+    Logs the full sampling parameter dump to console (opt-in). Completion and chat
+    requests also hold the prompt or the messages, which belong to log_prompt, so only
+    the fields of the base sampler request are included.
+    """
     if config.logging.log_generation_params:
-        logger.info(f"{label} generation options: {kwargs}\n")
+        options = {**kwargs, **params.model_dump(include=set(BaseSamplerRequest.model_fields))}
+        logger.info(f"{label} generation options: {options}\n")
 
 
 def log_prompt(prompt: str, label: str, negative_prompt: Optional[str] = None):

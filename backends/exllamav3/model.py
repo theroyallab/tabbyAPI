@@ -3232,11 +3232,10 @@ class ExllamaV3Container:
             # Some options are too large, so log the args instead
             log_generation_params(
                 label,
+                params,
                 request_id=request_id,
                 bos_token_id=self.bos_token_id,
                 eos_token_id=eos_tokens,
-                prompt=prompt,
-                **params.model_dump(exclude={"prompt"}),
                 # auto_scale_penalty_range=auto_scale_penalty_range,  # TODO
             )
 
