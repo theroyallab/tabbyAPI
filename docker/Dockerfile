@@ -31,7 +31,7 @@ WORKDIR /app
 # Get requirements
 COPY pyproject.toml .
 
-# Install cu12 group — pins torch+cu128, exllamav3+cu128,
+# Install cu12 group — pins torch+cu128, exllamav3+cuda (NVRTC),
 # and flash-linear-attention.
 RUN pip install --no-cache-dir .[cu12]
 

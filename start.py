@@ -93,20 +93,6 @@ def get_user_choice(question: str, options_dict: dict):
     return choice
 
 
-# There are no CUDA 12 wheels of torch and exllamav3 for Python 3.14
-CU12_MAX_PYTHON = (3, 13)
-
-
-def python_version() -> str:
-    return "%d.%d" % sys.version_info[:2]
-
-
-def nvidia_default_lib() -> str:
-    """The CUDA backend for an NVIDIA GPU: 12.x, unless Python is too new for it."""
-
-    return "cu13" if sys.version_info[:2] > CU12_MAX_PYTHON else "cu12"
-
-
 def get_install_features(lib_name: str = None):
     """Fetches the appropriate requirements file depending on the GPU"""
     install_features = None
@@ -117,22 +103,15 @@ def get_install_features(lib_name: str = None):
         has_amd = platform.system() == "Linux" and pathlib.Path("/dev/kfd").exists()
 
         if has_nvidia:
-            lib_name = nvidia_default_lib()
-            if lib_name == "cu12":
-                print("Auto-detected NVIDIA GPU. Using CUDA 12.x backend.")
-            else:
-                print(
-                    "Auto-detected NVIDIA GPU. Using CUDA 13.x backend: CUDA 12.x has no "
-                    f"wheels for Python {python_version()}. "
-                    "CUDA 13 needs NVIDIA driver 580 or newer."
-                )
+            lib_name = "cu12"
+            print("Auto-detected NVIDIA GPU. Using CUDA 12.x backend.")
         elif has_amd:
             lib_name = "rocm"
             print("Auto-detected AMD GPU. Using the ROCm backend.")
         else:
             gpu_lib_choices = {
                 "A": {"pretty": "NVIDIA Cuda 12.x", "internal": "cu12"},
-                "B": {"pretty": "NVIDIA Cuda 13.x", "internal": "cu13"},
+                "B": {"pretty": "NVIDIA Cuda 13.x (driver 580+)", "internal": "cu13"},
                 "C": {"pretty": "AMD ROCm (RDNA2 to RDNA4, Linux)", "internal": "rocm"},
             }
             print(
@@ -140,9 +119,8 @@ def get_install_features(lib_name: str = None):
                 "Please ensure you have an NVIDIA GPU (with nvidia-smi) "
                 "or an AMD GPU (with /dev/kfd) installed."
             )
-            default_choice = "Cuda 12.x (A)" if nvidia_default_lib() == "cu12" else "Cuda 13.x (B)"
             user_input = get_user_choice(
-                f"Select your GPU. If you don't know, select {default_choice}",
+                "Select your GPU. If you don't know, select Cuda 12.x (A)",
                 gpu_lib_choices,
             )
             lib_name = gpu_lib_choices.get(user_input, {}).get("internal")
@@ -168,12 +146,11 @@ def get_install_features(lib_name: str = None):
         start_options["rocm_targets"] = targets
         print("Saving your GPU target(s) to start options.")
 
-    # A choice saved or given on the command line can still be cu12
-    if lib_name == "cu12" and nvidia_default_lib() == "cu13":
+    # cu13 currently ships Python 3.12+ wheels only
+    if lib_name == "cu13" and sys.version_info[:2] < (3, 12):
         print(
-            f"WARN: CUDA 12.x has no wheels for Python {python_version()}, so torch "
-            "and ExLlamaV3 won't install. Use --gpu-lib cu13 (needs NVIDIA driver 580 "
-            "or newer), or a Python 3.13 or older environment."
+            "WARN: CUDA 13.x wheels require Python 3.12 or newer. "
+            "Use --gpu-lib cu12 or a Python 3.12+ environment."
         )
 
     # Assume default if the file is invalid

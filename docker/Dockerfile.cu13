@@ -31,7 +31,7 @@ WORKDIR /app
 # Get requirements
 COPY pyproject.toml .
 
-# Install cu13 group. This uses torch 2.11.0+cu130 with exllamav3 cu132
+# Install cu13 group — pins torch 2.11.0+cu130 with exllamav3+cuda (NVRTC)
 # wheels.
 RUN pip install --no-cache-dir .[cu13]
 

@@ -1,5 +1,8 @@
-"""The start script's CUDA backend for NVIDIA GPUs: CUDA 12, except on Python
-3.14, which has no CUDA 12 wheels of torch and exllamav3."""
+"""The start script's CUDA backend selection and pyproject.toml CUDA wheel coverage.
+
+ExLlamaV3 v1.8.0+ NVRTC wheels are CUDA-version independent (+cuda.torchX.Y.Z),
+while PyTorch still ships separate cu128 (cu12) and cu130 (cu13) wheels.
+"""
 
 import tomllib
 
@@ -16,28 +19,27 @@ def detect_nvidia(monkeypatch, version):
     monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
 
 
-@pytest.mark.parametrize(
-    "version, lib", [((3, 10, 0), "cu12"), ((3, 13, 5), "cu12"), ((3, 14, 0), "cu13")]
-)
-def test_detected_nvidia_gpu_gets_a_backend_with_wheels(monkeypatch, version, lib):
+@pytest.mark.parametrize("version", [(3, 10, 0), (3, 13, 5), (3, 14, 0)])
+def test_detected_nvidia_gpu_defaults_to_cu12_across_supported_pythons(monkeypatch, version):
     detect_nvidia(monkeypatch, version)
-    assert start.get_install_features() == lib
-    assert start.start_options["gpu_lib"] == lib
+    assert start.get_install_features() == "cu12"
+    assert start.start_options["gpu_lib"] == "cu12"
 
 
-def test_explicit_cu12_on_python_314_is_kept_with_a_warning(monkeypatch, capsys):
+def test_explicit_cu13_on_python_below_312_warns(monkeypatch, capsys):
+    detect_nvidia(monkeypatch, (3, 11, 0))
+    assert start.get_install_features("cu13") == "cu13"
+    assert "--gpu-lib cu12" in capsys.readouterr().out
+
+
+def test_no_warning_for_cu12_or_cu13_where_they_have_wheels(monkeypatch, capsys):
     detect_nvidia(monkeypatch, (3, 14, 0))
-    assert start.get_install_features("cu12") == "cu12"
-    assert "--gpu-lib cu13" in capsys.readouterr().out
-
-
-def test_no_warning_for_cu12_where_it_has_wheels(monkeypatch, capsys):
-    detect_nvidia(monkeypatch, (3, 13, 0))
     start.get_install_features("cu12")
+    start.get_install_features("cu13")
     assert "WARN" not in capsys.readouterr().out
 
 
-def python_versions(group, package):
+def python_versions(group, package, platform_system="Linux"):
     with open("pyproject.toml", "rb") as f:
         reqs = [Requirement(r) for r in tomllib.load(f)["project"]["optional-dependencies"][group]]
     return {
@@ -48,16 +50,27 @@ def python_versions(group, package):
         if r.marker.evaluate(
             {
                 "python_version": f"3.{minor}",
-                "platform_system": "Linux",
-                "platform_machine": "x86_64",
+                "platform_system": platform_system,
+                "platform_machine": "x86_64" if platform_system == "Linux" else "AMD64",
             }
         )
     }
 
 
-def test_the_cutoff_matches_the_wheels_in_pyproject():
-    # If CUDA 12 wheels for a newer Python appear, CU12_MAX_PYTHON should move with them
-    newest_cu12 = max(python_versions("cu12", "exllamav3"), key=lambda v: int(v.split(".")[1]))
-    assert newest_cu12 == "%d.%d" % start.CU12_MAX_PYTHON
-    assert {"3.12", "3.13", "3.14"} <= python_versions("cu13", "exllamav3")
-    assert {"3.12", "3.13", "3.14"} <= python_versions("cu13", "torch")
+def test_cuda_extras_cover_expected_pythons_with_nvrtc_exllamav3_wheels():
+    with open("pyproject.toml", "rb") as f:
+        extras = tomllib.load(f)["project"]["optional-dependencies"]
+
+    for plat in ("Linux", "Windows"):
+        assert {"3.10", "3.11", "3.12", "3.13", "3.14"} <= python_versions("cu12", "torch", plat)
+        assert {"3.10", "3.11", "3.12", "3.13", "3.14"} <= python_versions(
+            "cu12", "exllamav3", plat
+        )
+        assert {"3.12", "3.13", "3.14"} <= python_versions("cu13", "torch", plat)
+        assert {"3.12", "3.13", "3.14"} <= python_versions("cu13", "exllamav3", plat)
+
+    for group, expected_torch in (("cu12", "torch2.9.0"), ("cu13", "torch2.11.0")):
+        wheels = [Requirement(r) for r in extras[group] if Requirement(r).name == "exllamav3"]
+        for wheel in wheels:
+            assert f"exllamav3-1.8.0%2Bcuda.{expected_torch}-" in wheel.url
+            assert "+cu12" not in wheel.url and "+cu13" not in wheel.url
